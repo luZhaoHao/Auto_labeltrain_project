@@ -7,6 +7,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from auto_tune.modules.dataset_snapshot import (
     SnapshotConflictError,
@@ -21,7 +22,8 @@ def _make_source(tmp_path, n=4, names=None):
     source = tmp_path / "source"
     source.mkdir(exist_ok=True)
     for i in range(n):
-        (source / f"img{i}.jpg").write_bytes(f"image-{i}".encode())
+        Image.new("RGB", (32, 32), color=(i * 29 % 255, 40, 60)).save(
+            source / f"img{i}.jpg", format="PNG")
         (source / f"img{i}.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
     names = names or {0: "defect"}
     lines = ["names:"]

@@ -2,6 +2,7 @@
 
 import tempfile
 import os
+import pytest
 from auto_tune.modules.dataset_analyzer.bbox_geometry import (
     parse_yolo_label, compute_bbox_size_stats, compute_aspect_ratio_range,
     compute_overlap_analysis, compute_spatial_bias
@@ -17,8 +18,36 @@ def test_parse_yolo_label():
     os.unlink(path)
     assert len(boxes) == 2
     assert boxes[0]["class_id"] == 0
-    assert boxes[0]["width"] == 128
-    assert boxes[0]["height"] == 144
+    # Rows are parsed as float32 exactly like locked ultralytics 8.3.253.
+    assert boxes[0]["width"] == pytest.approx(128, rel=1e-6)
+    assert boxes[0]["height"] == pytest.approx(144, rel=1e-6)
+
+
+def _write_label(content: str) -> str:
+    with tempfile.NamedTemporaryFile(mode="w", suffix=".txt", delete=False) as f:
+        f.write(content)
+        return f.name
+
+
+def test_numeric_formatting_duplicates_are_one_box():
+    path = _write_label("0 0.5 0.5 0.2 0.2\n0 0.500 0.500 0.200 0.200\n")
+    try:
+        assert len(parse_yolo_label(path, 640, 640)) == 1
+    finally:
+        os.unlink(path)
+
+
+def test_polygons_converting_to_the_same_box_are_one_target():
+    path = _write_label(
+        "0 0.4 0.4 0.6 0.4 0.6 0.6 0.4 0.6\n"
+        "0 0.400 0.400 0.600 0.400 0.600 0.600 0.400 0.600\n")
+    try:
+        boxes = parse_yolo_label(path, 640, 640)
+        assert len(boxes) == 1
+        assert boxes[0]["width"] == pytest.approx(128, rel=1e-6)
+        assert boxes[0]["height"] == pytest.approx(128, rel=1e-6)
+    finally:
+        os.unlink(path)
 
 
 def test_compute_bbox_size_stats_empty():

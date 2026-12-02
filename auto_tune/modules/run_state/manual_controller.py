@@ -173,9 +173,11 @@ class ManualRunController:
         broker,
         manager,
         reservation_token=None,
+        cache_roots=None,
     ):
         self.run_id = run_state.run_id
         self.reservation_token = reservation_token
+        self.cache_roots = tuple(cache_roots or ())
         self.run_state = run_state
         self.state_file = state_file
         self.cmd = cmd
@@ -335,6 +337,21 @@ class ManualRunController:
                 self._stop_applied = True
                 self._finish_cancelled_before_start()
                 return
+
+            if self.cache_roots:
+                # Ultralytics trusts labels/<split>.cache on a path/size hash;
+                # a tampered pickle would bypass the frozen labels. Drop the
+                # derived caches now, before the child reads them.
+                from auto_tune.modules.dataset_snapshot.cache_guard import (
+                    DerivedCacheError,
+                    purge_derived_dataset_caches,
+                )
+
+                try:
+                    purge_derived_dataset_caches(self.cache_roots)
+                except DerivedCacheError as exc:
+                    raise RuntimeError(
+                        "训练数据派生缓存不可信，未启动训练") from exc
 
             proc = await self._spawn_child()
 

@@ -86,6 +86,10 @@ class RunState:
     run_name: str | None
     terminal_reason: str | None
     finished_at: str | None = None
+    # Public-safe terminal result projection (relative names/metrics only). It
+    # is persisted with the terminal state so a page that connects after the
+    # controller is gone can still restore the real best-result card.
+    result: dict | None = None
 
     def __post_init__(self) -> None:
         if self.status not in RUN_STATUSES:

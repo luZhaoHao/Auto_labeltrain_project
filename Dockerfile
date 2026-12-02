@@ -1,11 +1,21 @@
-# Auto-Tune Studio — single Linux container (F1.2-B feasibility baseline).
+# Auto-Tune Studio — single Linux container (RTX 5090 delivery candidate B1).
 #
 # Runs the complete Studio Web UI (FastAPI + Jinja2 SPA) in one image and one
 # container. No Engine mode, no external job API, no second image, no
 # Web/Worker split. Persistent application directories are bind-mounted from
-# the host by compose.yaml and are created by docker/entrypoint.sh.
+# the host by compose.yaml (development) or compose.delivery.yaml (delivery)
+# and are created by docker/entrypoint.sh.
+#
+# The base image and the CUDA 12.8 PyTorch wheels are the B1 candidate for
+# RTX 5090 (Blackwell, sm_120). The tag is a historical CUDA image tag: its
+# maintenance status and security posture are part of the delivery review and
+# this candidate is not accepted until Codex completes the real build and the
+# target-server acceptance. Verified linux/amd64 manifest digest on 2026-11-18:
+# sha256:59e0e4376a0f16d10b03d3a14344b80a866a1674cb4948cb318291387ac05010
+# (recorded for the review; the tag is deliberately used for the build so the
+#  file stays buildable on every amd64 host).
 
-FROM nvidia/cuda:12.1.1-cudnn8-runtime-ubuntu22.04
+FROM nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04
 
 ENV DEBIAN_FRONTEND=noninteractive \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -56,12 +66,12 @@ RUN groupadd --gid 10001 studio \
 
 WORKDIR /opt/auto-tune
 
-# CUDA 12.1 wheels first. docker/requirements-runtime.txt deliberately omits
+# CUDA 12.8 wheels first. docker/requirements-runtime.txt deliberately omits
 # torch/torchvision so pip cannot resolve a CPU build over these.
 COPY --chown=studio:studio docker/requirements-runtime.txt ./docker/requirements-runtime.txt
 RUN python -m pip install --no-cache-dir \
-        --index-url https://download.pytorch.org/whl/cu121 \
-        torch==2.5.1 torchvision==0.20.1 \
+        --index-url https://download.pytorch.org/whl/cu128 \
+        torch==2.7.1 torchvision==0.22.1 \
     && python -m pip install --no-cache-dir \
         -r docker/requirements-runtime.txt
 

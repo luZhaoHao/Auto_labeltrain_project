@@ -51,7 +51,19 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "Project saved": "项目已保存",
         "Save failed": "保存失败",
         "Dataset Analysis": "数据集分析",
+        "Abnormal images": "异常图片",
+        "will be skipped during training": "张，训练时将跳过",
         "Training Analysis": "训练分析",
+        "Dataset Shortcut": "数据集快捷入口",
+        "Current dataset": "当前数据集",
+        "Select a registered dataset...": "选择已登记数据集...",
+        "Path unavailable": "路径不可用",
+        "Open dataset root": "打开数据集根目录",
+        "Dataset path filled in. Review it and run Analyze when ready.": "已填入数据集路径。确认无误后点击分析。",
+        "This registered dataset path is unavailable and cannot be selected.": "该登记数据集路径当前不可用，无法选择。",
+        "The current dataset path is not inside the allowed dataset root; it cannot be selected here.": "当前数据集路径不在允许的数据集根目录内，无法在此选择。",
+        "The current dataset path is missing; choose another registered dataset.": "当前数据集路径不存在，请选择其他已登记数据集。",
+        "No current dataset yet. Choose a registered dataset or the dataset root below.": "尚无当前数据集。请选择已登记数据集或下方数据集根目录。",
         "annotations": "标注数",
         "Label Rate": "标注率",
         "Quality Score": "质量评分",
@@ -123,7 +135,7 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "DBSCAN clustering radius": "DBSCAN 聚类半径",
         "DBSCAN min samples": "DBSCAN 最小样本数",
         "No Dataset Analysis Available": "暂无数据集分析结果",
-        "Upload a dataset ZIP above to start analysis.": "上传数据集 ZIP 开始分析。",
+        "Choose a dataset folder above to start analysis.": "请在上方选择数据集目录开始分析。",
         "Please run Module A dataset analysis first.": "请先运行数据集分析模块。",
         "Dataset quality score": "数据集质量评分",
         "Detected": "检测到",
@@ -138,8 +150,8 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "Vision Analysis": "视觉分析",
         "Vision analysis requires confusion_matrix_normalized.png and val_batch*.jpg from the training output directory.":
             "视觉分析需要训练输出目录中的图片文件（confusion_matrix_normalized.png、val_batch*.jpg）。",
-        "Upload a complete YOLO train directory ZIP, or ensure local detect/ directory has training results.":
-            "请上传包含以上图片文件的完整 YOLO train 目录 ZIP，或确保本地 detect/ 目录下有训练结果。",
+        "Choose a complete YOLO training directory, or ensure local detect/ has training results.":
+            "请选择包含以上图片文件的完整 YOLO 训练目录，或确保本地 detect/ 目录下有训练结果。",
         "Connection error": "连接错误",
         "go to Intelligent Analysis page": "前往智能分析页面",
         "detection project": "检测项目",
@@ -152,18 +164,32 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "Upload & Analyze": "上传并分析",
         "Analyzing...": "分析中...",
         "Analysis complete!": "分析完成！",
+        "Reference analysis (last manual analysis)": "参考分析（最近一次手动分析）",
+        "This is a saved reference analysis from a previous manual run; it is not the current task or the final best result.":
+            "这是上一次手动运行的已保存参考分析，不代表当前任务或最终最佳结果。",
+        "Training conditions": "训练条件",
+        "Metrics analysis": "指标分析",
+        "No metrics returned": "未返回指标",
+        "AI diagnosis": "AI 诊断",
+        "Not enabled": "未启用",
+        "No content returned": "未返回内容",
+        "Not executed": "未执行",
+        "Structured suggestion": "结构化建议",
+        "No adjustment suggested": "无需调整",
         "Enter dataset folder path...": "输入数据集文件夹路径...",
         "Enter train directory path...": "输入训练目录路径...",
         "Browse...": "浏览...",
         "Analyze": "分析",
         "Analyzing dataset...": "数据集分析中...",
         "Analyzing training results...": "训练结果分析中...",
-        "Enter the full path to your dataset folder (must contain images/ and labels/ or data.yaml)":
-            "输入数据集文件夹的完整路径（需包含 images/ 和 labels/ 或 data.yaml）",
+        "Enter the dataset folder path (images/ + labels/ with data.yaml or classes.txt).":
+            "输入数据集目录路径（images/ 和 labels/，配合 data.yaml 或 classes.txt）。",
         "Enter the path to a YOLO train directory (must contain results.csv and args.yaml)":
             "输入 YOLO 训练目录的路径（需包含 results.csv 和 args.yaml）",
         "Select this folder": "选择此文件夹",
         "Folder browsing failed": "目录浏览失败",
+        "No subfolders (only folders are shown here)":
+            "没有子文件夹（此处仅显示文件夹）",
 
         # Intelligent Analysis page
         "Intelligent Analysis (Page)": "智能分析",
@@ -196,7 +222,54 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "Auto-Tuning Controls": "自动调优控制",
         "Reference Run": "参考运行",
         "Auto-detect": "自动检测",
-        "Max Retries": "最大重试次数",
+        "Max Retries": "最大调优迭代次数",
+        "Max Tuning Iterations": "最大调优迭代次数",
+        "Total tuning iterations, including failed/cancelled slots; it is not an extra failure-retry budget.":
+            "调优总迭代次数（失败/取消也占用一次），不是额外的失败重试预算。",
+        "Training Data Ratio (%)": "训练数据比例（%）",
+        "Only the reference snapshot's train split is sampled; the validation split stays complete and fixed. 100% uses the full train split.":
+            "仅对参考快照的训练集抽样；验证集保持完整且固定。100% 使用完整训练集。",
+        "Inherited Training Conditions": "参考运行的训练条件（原值保留）",
+        "Select a reference run to preview the exact inherited conditions.":
+            "选择参考运行后，这里会显示参考运行的真实条件与本次可确认的条件。",
+        "I confirm the training conditions (model/image size/batch) and the training data ratio above for this run.":
+            "我已确认本次训练使用的模型/尺寸/batch 训练条件与训练数据比例。",
+        "Differs from product defaults": "与产品默认不同",
+        "inherited": "参考",
+        "default": "默认",
+        "This run's training conditions": "本次训练条件",
+        "Model": "模型",
+        "Image Size": "图像尺寸",
+        "Batch": "Batch",
+        "The reference run keeps its original conditions; differences are recorded and shown.":
+            "参考运行保留真实原值；本次条件与差异会被记录并展示。",
+        "Confirmed training conditions": "本次确认的训练条件",
+        "differ from the reference run": "与参考运行不同",
+        "unknown (not recorded in history)": "未知（历史未记录）",
+        "Inherit reference run weight": "继承参考运行权重",
+        "Inherit study weight": "沿用研究权重",
+        "Formal Training Model": "正式训练模型",
+        "I confirm the formal training model, image size, batch and epochs shown above.":
+            "我已确认上述正式训练的模型、尺寸、batch 与轮数。",
+        "Dataset report is incomplete or unavailable; please analyze the dataset again.":
+            "数据集报告不完整或不可用，请重新分析数据集。",
+        "Reference run (original)": "参考运行（原值）",
+        "this run": "本次",
+        "Differs from the reference run": "与参考运行不同",
+        "Image size must be a multiple of 32 between 32 and 2048":
+            "图像尺寸必须是 32..2048 的 32 整数倍",
+        "Batch must be an integer 1..256": "Batch 必须是 1..256 的整数",
+        "Please confirm the training conditions before starting.":
+            "请先确认本次训练条件再开始训练。",
+        "must be an integer 10..100": "必须是 10..100 的整数",
+        "Training data ratio must be an integer 10..100": "训练数据比例必须是 10..100 的整数",
+        "Please confirm the inherited reference-run conditions before starting.":
+            "请先确认继承的参考运行条件再开始训练。",
+        "Training data ratio": "训练数据比例",
+        "train samples; validation split complete": "张训练样本；验证集完整",
+        "full train split": "完整训练集",
+        "Tuning on a subset; training conditions differ from a full-train reference, so score differences cannot be attributed to parameters alone.":
+            "本次为子集调优，训练条件与全量参考不同，不能把分数差异全部归因于调参。",
         "Mode": "模式",
         "Dry-Run (generate plan only)": "干运行（仅生成计划）",
         "Full Training": "完整训练",
@@ -250,6 +323,27 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "Unknown": "未知",
         "运行控制已中断，无法确认或继续原进程": "运行控制已中断，无法确认或继续原进程",
         "状态无法确认": "状态无法确认",
+        "中断": "中断",
+        # 刷新/切换后的只读恢复（LLM 调优）
+        "Restoring the current task from the server...": "正在从服务器恢复当前任务...",
+        "Current task restored. This is a read-only replay; no training or analysis was started.": "已恢复当前任务。此处为只读回放，未重新开始训练或分析。",
+        "The connection ended before a terminal status arrived; the server state is authoritative.": "连接在终态到达前结束，以服务器状态为准。",
+        "No report is available for this task; the analysis may not have been generated. Check the training monitor or history.": "本次任务没有可查看的报告，分析可能尚未生成；请到训练监控或历史中查看。",
+        "Stopping the task...": "正在停止任务...",
+        "停止中...": "停止中...",
+        "Requesting stop...": "正在请求停止...",
+        "Refresh status": "刷新状态",
+        "Refreshing status...": "正在刷新状态...",
+        "The server is still running this task; monitoring continues.": "服务端仍在运行该任务，监控继续。",
+        "连接中断": "连接中断",
+        "Connection interrupted; checking the server state...": "连接已中断，正在检查服务器状态...",
+        "Connection interrupted; reconnected to the current task.": "连接已中断，已重新连接当前任务。",
+        "State unknown: the connection was interrupted; the task may still be running. Use Refresh status or retry Stop.": "状态无法确认：连接已中断，任务可能仍在运行；可使用“刷新状态”或重试停止。",
+        "Restored task": "已恢复任务",
+        "停止未确认": "停止未确认",
+        "Stop requested; the server is still running this task. Monitoring continues.": "已发送停止请求，服务端仍在运行该任务，监控继续。",
+        "The server is still running this task; monitoring and the stop entry are kept.": "服务端仍在运行该任务，已保留监控与停止入口。",
+        "Unable to confirm the server state; the task may still be running.": "无法确认服务端状态，任务可能仍在运行。",
         # HPO 所有权下的公共监控空状态（未绑定任何正式运行）
         "Not selected": "未选择",
 
@@ -774,6 +868,11 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "Trial Count (includes failed/cancelled slots)":
             "试验次数（包含失败/取消槽）",
         "Epochs per Trial": "每次训练轮数",
+        "Exploration Data Ratio (%)": "探索数据比例（%）",
+        "I confirm the formal training model, image size, batch (frozen by the study) and epochs shown above.":
+            "我已确认上述正式训练使用的模型、尺寸、batch（由研究冻结）与轮数。",
+        "Only the bound snapshot's train split is sampled; the validation split stays complete and fixed.":
+            "仅对已绑定快照的训练集抽样；验证集保持完整且固定。",
         "Single-trial Timeout (s)": "单试验超时（秒）",
         "Create & Start Tuning": "创建并开始调优",
         "Current Task (Frozen Facts)": "当前任务（冻结事实）",
@@ -803,6 +902,47 @@ TRANSLATIONS: dict[str, dict[str, str]] = {
         "Best Search Parameters (technical)": "最佳搜索参数（技术细节）",
         "Dataset": "数据集",
         "Images": "图片",
+        # 结果产物与位置（客户现场反馈）
+        "Download PT": "下载 PT",
+        "Result Actions": "结果操作",
+        "Browse Results": "浏览结果目录",
+        "Browse result folder": "浏览结果目录",
+        "View result folder": "查看结果目录",
+        "View snapshot folder": "查看快照目录",
+        "Copy server path": "复制服务器路径",
+        "Server path is not configured; contact operations.":
+            "服务器路径未配置，请联系运维。",
+        "Copied": "已复制",
+        "Copy failed": "复制失败",
+        "Results directory": "结果目录",
+        "Snapshot location": "快照位置",
+        "Server location": "服务器位置",
+        "Container location": "容器位置",
+        "Browse Snapshot": "浏览快照",
+        "Snapshot Files": "快照文件",
+        "No best.pt available": "没有可下载的 best.pt",
+        "Run not completed": "该运行未成功完成",
+        "Result folder unavailable": "结果目录不可用",
+        "Overall best is the reference run": "总最佳为原始参考运行",
+        "Right-click for result actions": "右键查看结果操作",
+        "Open snapshot": "打开快照",
+        "Result file": "结果文件",
+        "Snapshot file": "快照文件",
+        "Parent folder": "上级目录",
+        "The overall best is the original reference run; download it from History.":
+            "总最佳为原始参考运行，请到历史记录中下载其 PT。",
+        "Copy": "复制",
+        "The snapshot location could not be verified.": "快照位置无法确认。",
+        "No snapshot is associated with this run.": "该运行没有关联的快照。",
+        "The weight path is not safe to download.": "权重路径不是安全的训练产物，已拒绝下载。",
+        # 普通训练默认初始权重绑定
+        "Bound the configured initial weight.": "已自动选择服务端配置的初始权重。",
+        "The configured initial weight is not in the controlled library; upload it or choose another.":
+            "服务端配置的初始权重不在受控权重库中：请先上传该权重或手动选择。",
+        "The configured initial weight is invalid; fix the configuration or choose a weight.":
+            "服务端配置的初始权重无效：请修正配置或手动选择权重。",
+        "Failed to read the default initial weight; reopen this window or choose one manually.":
+            "读取默认初始权重失败：请重新打开本窗口或手动选择。",
     },
     "en": {
         # Only include entries that differ from the key (no-op / identity entries can be omitted)

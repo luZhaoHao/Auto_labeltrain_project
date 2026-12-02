@@ -108,7 +108,11 @@ class FakeAdapter:
                  "save": True, "plots": False, "amp": False}
         effective = dict(fixed)
         effective["model"] = study.model_binding.model_path
-        effective["data"] = study.snapshot_binding.data_yaml_path
+        effective["data"] = (
+            study.train_subset.data_yaml_path
+            if getattr(study, "train_subset", None) is not None
+            else study.snapshot_binding.data_yaml_path
+        )
         effective["epochs"] = study.config.epochs
         effective["seed"] = study.config.seed
         effective["batch"] = config.batch

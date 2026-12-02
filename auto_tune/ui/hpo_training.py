@@ -20,7 +20,7 @@ import json
 import os
 import re
 import stat
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any, Callable
 
@@ -84,12 +84,12 @@ class HpoArtifactError(Exception):
 
 
 class FormalTrainingConfig(BaseModel):
-    """正式训练请求体：四项条件都必须携带，但只有 ``epochs`` 会被采纳。
+    """正式训练请求体（已批准的切换契约）。
 
-    batch/imgsz/device 必须与当前研究的权威执行条件逐项相等（见
-    :func:`resolve_hpo_formal_training`），否则零启动拒绝；保留这四个字段是为了
-    兼容既有请求形态与字段级错误投影。数值使用 HPO 模块的严格类型（拒绝
-    bool/字符串/浮点替代整数），设备沿用 ``cpu`` 或单个 GPU 编号 0..63。
+    用户可在启动前确认本次正式训练使用的受控模型、图像尺寸、Batch 与轮数；
+    ``device`` 仍必须与研究的权威执行设备一致。``model_id`` 必须来自受控权重库
+    （``sha256:<64 hex>``），缺省表示沿用研究绑定的初始权重。数值使用 HPO 模块
+    的严格类型（拒绝 bool/字符串/浮点替代整数）。
     """
 
     model_config = ConfigDict(extra="forbid")
@@ -98,6 +98,8 @@ class FormalTrainingConfig(BaseModel):
     batch: StrictInt = Field(ge=1, le=256)
     imgsz: StrictInt = Field(ge=32, le=2048)
     device: str
+    model_id: str | None = Field(
+        default=None, pattern=r"^sha256:[0-9a-f]{64}$")
 
     @field_validator("imgsz")
     @classmethod
@@ -133,10 +135,18 @@ class VerifiedFormalTraining:
     value: float | None
     epoch: int | None
     search: dict           # 六个搜索参数（只读）
-    original: dict         # 原研究的 epochs/batch/imgsz/device
-    training_config: dict  # 实际生效的四项条件
+    original: dict         # 原研究的 model/epochs/batch/imgsz/device
+    training_config: dict  # 实际生效的条件（model_id/name + epochs/batch/imgsz/device）
     differences: dict      # 与原研究不同的条件
     effective: dict        # 完整训练参数（FIXED_PARAMS + 绑定 + 搜索参数 + 四项条件）
+    # 本次初始权重身份（id/name/source）；默认值仅为旧构造兼容。
+    model: dict = field(default_factory=dict)
+    # 正式训练始终使用绑定快照的完整训练集；探索子集只用于产生候选参数。
+    dataset_scope: str = "full_train"
+    exploration_ratio_percent: int = 100
+    exploration_subset_id: str | None = None
+    # Frozen dataset roots whose derived label caches must be rebuilt at launch.
+    cache_roots: tuple[str, ...] = ()
 
     def source_metadata(self, *, runtime_run_id: str | None = None,
                         train_name: str | None = None) -> dict:
@@ -157,8 +167,12 @@ class VerifiedFormalTraining:
             "search_params": dict(self.search),
             "original_conditions": dict(self.original),
             "training_config": dict(self.training_config),
+            "model": dict(self.model),
             "differences": dict(self.differences),
             "seed": self.effective.get("seed"),
+            "dataset_scope": self.dataset_scope,
+            "exploration_ratio_percent": self.exploration_ratio_percent,
+            "exploration_subset_id": self.exploration_subset_id,
             "runtime_run_id": runtime_run_id,
             "train_name": train_name,
         }
@@ -175,13 +189,16 @@ def parse_formal_request(payload: Any) -> TrainBestRequest:
 def resolve_hpo_formal_training(service, runner, manager, study_id: str,
                                 trial_id: str,
                                 training_config: FormalTrainingConfig,
+                                *, model_resolver=None,
                                 ) -> VerifiedFormalTraining:
     """重验证 rank-1 SUCCESS、绑定、执行记录与已完成状态后重建完整参数。
 
-    只采纳请求里的 ``epochs``；batch/imgsz/device 必须与研究的权威执行条件相等，
-    失配即 ``HPO_INVALID_CONFIG`` 零启动。除 epochs 外的固定参数、初始权重、快照
-    与 seed 一律取自权威记录。``warmup_epochs`` 等候选条件在**新的** epochs 下
-    重新校验，不合法时安全拒绝（``HPO_SOURCE_INVALID``），绝不静默裁剪最佳参数。
+    正式训练的条件在启动前显式确认：受控模型（``model_id``，缺省沿用研究绑定
+    的初始权重）、epochs、batch、imgsz；``device`` 仍必须与研究的权威执行设备
+    一致。正式训练始终使用完整训练集。搜索阶段的六个候选参数只从权威记录重建，
+    并在**新的** epochs 下重新校验；不合法时安全拒绝（``HPO_SOURCE_INVALID``），
+    绝不静默裁剪或换模型。``model_resolver`` 把受控 ``model_id`` 解析为当前库
+    事实；未注入解析器时不允许客户端选择模型。
     """
     if not isinstance(study_id, str) or not STUDY_ID_RE.fullmatch(study_id):
         raise HpoError("HPO_SOURCE_INVALID", "研究 ID 格式不合法")
@@ -242,29 +259,68 @@ def resolve_hpo_formal_training(service, runner, manager, study_id: str,
             "HPO_SOURCE_INVALID",
             "最佳试验的搜索参数在新的训练轮数下不合法，未启动训练") from exc
 
+    # 初始权重：默认沿用研究绑定的权重；显式选择时只能来自受控权重库，并由
+    # 注入的解析器在当前库事实下重新解析（不存在/被替换即拒绝）。
+    study_model_name = os.path.basename(study.model_binding.model_path)
+    model_path = study.model_binding.model_path
+    model_name = study_model_name
+    model_id = None
+    model_source = "study"
+    if config.model_id is not None:
+        if model_resolver is None:
+            raise HpoError("HPO_INVALID_CONFIG",
+                           "受控权重库不可用，无法更换初始权重")
+        try:
+            record = model_resolver(config.model_id)
+        except Exception as exc:
+            raise HpoError(
+                "HPO_INVALID_CONFIG",
+                "所选初始权重不可用，请从受控权重库重新选择") from exc
+        if getattr(record, "model_id", None) != config.model_id:
+            raise HpoError("HPO_INVALID_CONFIG", "所选初始权重身份不一致")
+        model_path = str(getattr(record, "path", "") or "")
+        model_name = getattr(record, "name", None) or os.path.basename(model_path)
+        model_id = config.model_id
+        model_source = "selected"
+    if not model_path or not model_path.lower().endswith(".pt"):
+        raise HpoError("HPO_INVALID_CONFIG",
+                       "正式训练的初始权重必须是受控权重库中的 .pt 文件")
+    try:
+        from auto_tune.modules.hpo.storage import reject_link_chain
+
+        reject_link_chain(Path(model_path), code="HPO_INVALID_CONFIG")
+    except HpoError:
+        raise
+    if _is_link_like(Path(model_path)) or not Path(model_path).is_file():
+        raise HpoError("HPO_INVALID_CONFIG", "正式训练的初始权重文件不可用")
+
     original = {
+        "model": study_model_name,
         "epochs": study.config.epochs,
         "batch": execution.config.batch,
         "imgsz": execution.config.imgsz,
         "device": execution.config.device,
     }
-    # 除 epochs 外全部冻结：batch/imgsz/device 必须与研究的权威执行条件逐项相等，
-    # 任何失配都是配置冲突（零启动），绝不静默覆盖客户端传值。
-    for name in ("batch", "imgsz", "device"):
-        if getattr(config, name) != original[name]:
-            raise HpoError(
-                "HPO_INVALID_CONFIG",
-                f"正式训练的 {name} 必须与当前研究的执行条件一致")
-    actual = {"epochs": config.epochs, "batch": original["batch"],
-              "imgsz": original["imgsz"], "device": original["device"]}
+    # device 仍冻结为研究的权威执行设备；模型/尺寸/batch/轮数可在启动前确认。
+    if config.device != original["device"]:
+        raise HpoError(
+            "HPO_INVALID_CONFIG",
+            "正式训练的计算设备必须与当前研究的执行设备一致")
+    actual = {"model": model_name, "model_id": model_id,
+              "epochs": config.epochs, "batch": config.batch,
+              "imgsz": config.imgsz, "device": config.device}
     differences = {key: {"original": original[key], "requested": actual[key]}
-                   for key in original if original[key] != actual[key]}
+                   for key in ("model", "epochs", "batch", "imgsz")
+                   if original[key] != actual[key]}
 
     effective = dict(FIXED_PARAMS)
-    effective["model"] = study.model_binding.model_path
+    effective["model"] = model_path
     effective["data"] = study.snapshot_binding.data_yaml_path
     effective["seed"] = study.config.seed
-    effective.update(actual)
+    effective.update({
+        "epochs": config.epochs, "batch": config.batch,
+        "imgsz": config.imgsz, "device": config.device,
+    })
     effective.update(candidate)
     # 最后施加正式训练覆盖，保证 plots=True 是这一次重建的唯一权威取值
     # （四项条件与六个搜索参数都不含该键，覆盖不会被后续 update 顶掉）。
@@ -286,7 +342,13 @@ def resolve_hpo_formal_training(service, runner, manager, study_id: str,
         original=original,
         training_config=actual,
         differences=differences,
+        model={"model_id": model_id, "name": model_name, "source": model_source},
         effective=effective,
+        dataset_scope="full_train",
+        exploration_ratio_percent=study.config.train_ratio_percent,
+        exploration_subset_id=(study.train_subset.subset_id
+                               if study.train_subset is not None else None),
+        cache_roots=(study.snapshot_binding.snapshot_path,),
     )
 
 
@@ -971,6 +1033,8 @@ def _scan_formal_runs(*, log_dir, detect_dir, study_id: str, manager=None,
             "source_trial_id": source.get("trial_id"),
             "source_trial_number": source.get("trial_number"),
             "training_config": source.get("training_config"),
+            "model": source.get("model"),
+            "original_conditions": source.get("original_conditions"),
             "search_params": source.get("search_params"),
             "differences": source.get("differences"),
             "source_readable": True,
@@ -1126,6 +1190,7 @@ def submit_formal_training(deps: TrainingSubmitDeps,
         broker=broker,
         manager=deps.run_manager,
         reservation_token=reservation_token,
+        cache_roots=verified.cache_roots,
     )
     controller.source_hpo = {
         "mode": FORMAL_SOURCE_MODE,
@@ -1161,6 +1226,7 @@ def _json_accepted(run_state, train_name: str, verified: VerifiedFormalTraining)
             "epoch": verified.epoch,
         },
         "training_config": dict(verified.training_config),
+        "model": dict(verified.model),
         "differences": dict(verified.differences),
         "links": {
             "monitor": "/api/training/running",
@@ -1299,7 +1365,8 @@ def _deref(value):
 
 
 def create_hpo_training_router(*, service, runner, manager, detect_dir, log_dir,
-                               build_deps, index=None, opener=None) -> Any:
+                               build_deps, index=None, opener=None,
+                               model_resolver=None) -> Any:
     """Build the formal-training + linked-results router (prefix ``/api/hpo``).
 
     ``service``/``runner``/``manager`` may be instances or zero-arg accessors;
@@ -1331,7 +1398,8 @@ def create_hpo_training_router(*, service, runner, manager, detect_dir, log_dir,
         try:
             verified = resolve_hpo_formal_training(
                 _deref(service), _deref(runner), _deref(manager), study_id,
-                payload.trial_id, payload.training_config)
+                payload.trial_id, payload.training_config,
+                model_resolver=model_resolver)
         except HpoError as exc:
             return hpo_training_error_response(exc)
         except Exception:  # defensive: never leak an internal traceback

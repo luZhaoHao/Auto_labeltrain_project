@@ -3,14 +3,14 @@
 [中文](README.md) | [English](README_EN.md)
 
 > [!IMPORTANT]
-> **最终稳定版本：Auto-Tune Studio `v0.2.1`（2026-09-29）**
-> 本版本已完成 Windows ZIP 线下试用验收、Docker NVIDIA GPU 公开交付、正常训练、HPO、LLM 调优、FP32 ONNX 导出及持久化验收。后续以维护性更新为主。
+> **稳定版源码更新：Auto-Tune Studio `v0.2.2`（2026-12-02）**
+> 本次更新包含数据审核、固定训练子集、HPO 与大模型调优、Home 目录浏览及训练分析修复。Ubuntu 22.04 / RTX 5090 现场核心流程、下载和整机重启恢复已完成验收。详见 [版本说明](CHANGELOG.md)。
 >
 > - [后续研发路线与实施评估（DOCX）](docs/Auto-Tune后续研发路线与实施评估_研发执行版.docx)
 > - [软件安装手册（DOCX）](docs/Auto-Tune软件安装手册.docx)
 > - [软件操作手册（DOCX）](docs/Auto-Tune软件操作手册.docx)
 >
-> 官方线上安装方式为从 GHCR 拉取 Docker GPU 镜像，或从本仓库源码运行。Windows ZIP 仅供线下试用，不上传公开仓库；需要时请联系艾卡获取。Windows 与 Docker 首次安装、首次训练需要网络，受限网络请使用 VPN。
+> 本次发布更新 GitHub 源码，不自动发布新的 GHCR 镜像；请从本次源码构建，或使用另行交付的已验收镜像。旧 GHCR 0.2.1 不含本次修复。Windows ZIP 仅供线下试用，不上传公开仓库；需要时请联系艾卡获取。Windows 与 Docker 首次安装、首次训练需要网络，受限网络请使用 VPN。
 
 Auto LabelTrain 是一个面向 YOLO 操作人员的本地 Web 工具。它把数据集质量检查、YOLO 训练、训练结果诊断、LLM 超参数建议、安全护栏、训练审计和实验历史整合在同一套界面中。
 
@@ -21,7 +21,7 @@ Auto LabelTrain 是一个面向 YOLO 操作人员的本地 Web 工具。它把�
 - LLM 建议的超参数是否安全，实际训练使用了什么命令？
 - 普通训练和自动调优的结果能否在同一处比较和追溯？
 
-> 当前正式验证环境：Windows 10/11 ZIP 安装，以及 Docker Desktop Linux Engine + NVIDIA GPU；运行时使用 Python 3.10、CUDA 12.1 和 Ultralytics YOLOv8 detection。YOLO11/26、其他视觉任务和模型结构自调整不在本版本范围内。
+> 本次现场验证环境：Ubuntu 22.04、RTX 5090、CUDA 12.8 / PyTorch cu128，Python 3.10、Ultralytics 8.3.253 detection；Windows 线下包属于先前验收范围，本次未重新打包。YOLO11/26、其他视觉任务和模型结构自调整不在本版本范围内。
 
 ## 工作流程
 
@@ -41,7 +41,7 @@ flowchart LR
 
 ## 界面示例
 
-以下截图为 v0.2 系列最终界面演示。0.2.1 未替换已批准的截图集；更完整的操作步骤和安装截图请查看顶部链接的安装手册与操作手册。
+以下截图为 v0.2 系列最终界面演示。0.2.2 未替换已批准的截图集；更完整的操作步骤和安装截图请查看顶部链接的安装手册与操作手册。
 
 ### Studio 首页
 
@@ -116,38 +116,33 @@ flowchart LR
 - 可选：DeepSeek API Key、Qwen-VL API Key
 - Windows 和 Docker 首次安装、首次训练需要保持网络畅通；网络受限时连接可用 VPN，以下载首次使用的 Ultralytics 权重。LLM 分析和调优需要持续访问外部 API。
 
-数据集应包含可被 Ultralytics 识别的 `data.yaml`。模型可使用 Ultralytics 模型名，例如 `yolov8n.pt`；首次使用时 Ultralytics 可能需要联网下载权重，也可以配置本地模型路径。
+数据集可通过目录选择接入，包含 `data.yaml` 或按标签编号排列的 `classes.txt`；两者并存时类别映射必须一致。模型可使用 Ultralytics 模型名，例如 `yolov8n.pt`；首次使用时 Ultralytics 可能需要联网下载权重，也可以配置本地模型路径。
 
 ## 安装
 
 ### 方式一：Docker GPU（官方推荐）
 
-联网环境推荐直接从公开的 GitHub Container Registry 拉取已验收镜像：
+本次稳定版源码应在当前目录构建，镜像内使用 CUDA 12.8 运行时：
 
 ```powershell
-docker pull ghcr.io/luzhaohao/auto-tune-studio:0.2.1
-docker tag ghcr.io/luzhaohao/auto-tune-studio:0.2.1 auto-tune:local
+docker build -t auto-tune:local .
 docker compose up -d --no-build
 ```
 
-无法直接访问 GHCR 的环境可使用单独交付的镜像归档：
+构建需要网络和可用的 NVIDIA GPU 容器环境。旧 GHCR `0.2.1` 不等同于本次源码；本次未声明新的公共镜像已经发布。
 
-```powershell
-docker load -i AutoTuneStudio-Docker-0.2.1-image.tar
-docker tag auto-tune:0.2.1 auto-tune:local
-docker compose up -d --no-build
-```
+另行取得离线交付目录时，按随包说明执行校验、加载镜像和部署。配置、原始数据、训练产物及凭据独立持久化；升级须保留原 Compose 项目、挂载与凭据卷，不能直接以新机示例覆盖现有客户服务。
 
-镜像归档只提供实际运行镜像；启动还需要 `AutoTuneStudio-Docker-0.2.1-source.zip` 中的 `compose.yaml` 和目录配置。请先解压配置包，再进入能直接看到 `compose.yaml` 的目录执行上述 Compose 命令。只导入镜像后在其他目录运行 `docker compose up` 会提示找不到配置文件。
+`compose.delivery.yaml` 对应另行交付的 `auto-tune:site-repairs-20261201` 镜像，通用模板默认手动启动；现场已验收的自启动策略由原部署 override 保留。源码构建使用上面的 `compose.yaml` 路线。
 
-也可以在源码根目录构建后启动：
+### 调优条件与停止规则
 
-```powershell
-docker build --pull=false -t auto-tune:local .
-docker compose up -d --no-build
-```
-
-Compose 正式启动会申请 NVIDIA GPU，并把配置、SQLite 索引、数据集、训练结果和权重持久化到宿主机 `docker-data/`（可通过环境变量改到其他目录）。
+- HPO 默认 5 次、每次 25 epoch、探索比例 50%；大模型训练比例默认 100%。以界面冻结条件为准。
+- 子集用于减少探索成本，仅抽训练集，验证集完整；子集与全量成绩差异不能全部归因于调参，最终效果需同条件或全量确认。
+- 大模型每轮合计最多修改 3 个参数。自动循环一次未超过历史最佳综合分即可正常结束，最大迭代次数只是上限。
+- 参考自动检测从最近有效训练分析报告取第一个运行；分析结束后核对运行和数据条件再调优。
+- 当前缺类样本可能阻止比例 HPO 创建；不应未经确认改写客户类别与标注，缺类兼容列为后续优化。
+- 现有 DOCX 手册和 README 截图保留原批准版本，界面参数与操作差异以本节及版本说明为准。本轮未新增 README 截图。
 
 ### 方式二：从源码运行
 

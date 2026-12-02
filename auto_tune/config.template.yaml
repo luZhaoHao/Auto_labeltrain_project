@@ -7,7 +7,7 @@ project:
   data_type: 示例数据类型，如"工业相机拍摄的 RGB 图像"
   extra: {}
   data_yaml: ''
-  model: yolov8n.pt
+  model: yolov8m.pt
 # API Key 不写入本文件。请通过 Studio UI 的“AI 服务配置”填写，
 # 或在环境中设置只读高优先级变量 AUTO_TUNE_TEXT_API_KEY / AUTO_TUNE_VISION_API_KEY。
 # 切勿把密钥写入此文件、命令行参数或脚本历史。
@@ -23,12 +23,13 @@ llm:
 vision:
   provider: qwen
   credential_ref: AutoTuneStudio/vision/qwen
-  model: qwen-vl-plus
+  model: qwen3-vl-plus
   endpoint: https://dashscope.aliyuncs.com/compatible-mode/v1/chat/completions
   temperature: 0.3
   max_tokens: 500
   enabled: true
-  error_crops_enabled: true
+  # 原始图与错误裁剪图默认不外发；仅混淆矩阵按既有授权使用。
+  error_crops_enabled: false
   allow_private_endpoint: false
 guardrails:
   mode: strict
@@ -105,4 +106,4 @@ training:
   batch: 16
   workers: 4
   data_yaml: ''
-  model: yolov8n.pt
+  model: yolov8m.pt

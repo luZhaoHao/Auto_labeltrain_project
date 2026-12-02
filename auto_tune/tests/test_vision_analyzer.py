@@ -28,6 +28,22 @@ def _yaml_key_config():
     }
 
 
+def test_error_crops_are_not_sent_by_default(monkeypatch):
+    calls = []
+    monkeypatch.setattr(
+        vision_analyzer, "analyze_confusion_matrix",
+        lambda *args, **kwargs: calls.append("confusion_matrix") or {})
+    monkeypatch.setattr(
+        vision_analyzer, "analyze_error_crops",
+        lambda *args, **kwargs: calls.append("error_crops") or {})
+
+    result = vision_analyzer.multimodal_consult(
+        "train1", {"vision": {"enabled": True}})
+
+    assert calls == ["confusion_matrix"]
+    assert "error_crop_analysis" not in result
+
+
 def test_vision_uses_resolved_credential_and_ignores_yaml_key(monkeypatch):
     captured = {}
     purposes = []

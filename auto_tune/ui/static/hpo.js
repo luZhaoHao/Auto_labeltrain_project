@@ -86,12 +86,24 @@
     watchFormal: false,
     formalRunName: null,
     formalInitialized: false,
+    // 用户手动选择的正式训练模型；列表刷新不得覆盖。
+    formalModelTouched: false,
     // 正式训练“打开结果文件夹”的逐条状态（train_name → {pending, hint}）：
     // 一条记录的提交/提示绝不影响另一条，切换研究时整体清空。
     formalFolders: {},
+    // 正式训练“停止”的逐条状态（train_name → {pending, hint, runId}）：
+    // 只允许一个请求在飞；迟到响应必须仍属于同一条运行身份才可更新界面。
+    formalStops: {},
     // 公共监控当前归属的 runtime 运行（只认 <kind>:<uuid4>）；null = 无归属，
     // 此时卡片诚实显示空状态，绝不保留全局最近运行。
     monitorRunId: null,
+    // 同条件验证（普通训练）由本页发起时拥有监控：它一旦运行，正式运行轮询
+    // 就不得把旧正式 run 抢占回监控。null = 没有验证运行在掌控监控。
+    verificationRunId: null,
+    verificationStudyId: null,
+    // 验证启动请求的归属代号：每次切换研究/离开 HPO/显式查看正式 run/发起新
+    // 验证/新的正式训练都会自增。迟到的启动流只有代号仍相等才有权改 UI/state。
+    verificationToken: 0,
     lastDetailError: null,
     snapshots: [],            // last read-only snapshot listing (labels/details)
     defaults: null,           // server-authoritative defaults (applied once)
@@ -184,6 +196,7 @@
     state.formalRunName = null;
     // 上一条正式训练的“打开结果文件夹”提示与在途状态不带进新的研究
     state.formalFolders = {};
+    state.formalStops = {};
     // 正式训练条件默认值由服务端给出，切换研究时重新读取原研究身份，
     // 但绝不把研究的 1epoch/64 当作正式生产默认（见 hpoLoadDefaults）。
     state.formalInitialized = false;
@@ -229,6 +242,15 @@
 
   function selectStudy(studyId) {
     stopPolling();
+    // 切到别的研究：本次验证运行不再属于当前关注对象，释放它的监控归属。
+    // 重选同一研究（含刷新恢复）不受影响，验证运行继续拥有监控。
+    if (state.verificationStudyId && studyId !== state.verificationStudyId) {
+      clearVerification();
+    } else if ((studyId || null) !== state.studyId) {
+      // 即使尚未认领验证身份（启动流在途），切走也意味着旧请求已过期；
+      // A→B→A 时字符串会再次相等，只有自增代号能识别它是另一次关注。
+      bumpVerificationToken();
+    }
     state.studyId = studyId || null;
     state.lastDetailError = null;
     rememberSelection(studyId);
@@ -286,9 +308,88 @@
   }
   window.hpoRestoreSelection = restoreSelection;
 
+  // 同条件验证的运行身份：只保存“本次验证运行”的 runtime id 供刷新后重连，
+  // 不保存任何指标/日志。刷新后是否仍有效由服务端事件流重新判定。
+  var VERIFICATION_KEY = 'autoTune.hpo.verificationRun';
+
+  function rememberVerification(studyId, runId) {
+    try {
+      window.localStorage.setItem(VERIFICATION_KEY, JSON.stringify(
+        { study_id: String(studyId), run_id: String(runId) }));
+    } catch (err) { /* storage disabled: reconnect is optional */ }
+  }
+
+  function forgetVerification() {
+    try { window.localStorage.removeItem(VERIFICATION_KEY); } catch (err) { /* ignore */ }
+  }
+
+  // 清理验证归属：验证运行结束后仍保留它的终态展示，直到用户切换研究、
+  // 发起新的正式训练或离开 HPO —— 这些正是“当前关注对象”发生变化的地方。
+  // 同时让任何在途的验证启动流立即过期：迟到回调不再有权认领监控。
+  function clearVerification() {
+    state.verificationRunId = null;
+    state.verificationStudyId = null;
+    bumpVerificationToken();
+    forgetVerification();
+  }
+
+  // 验证启动请求的归属代号。切换研究（含 A→B→A）、离开 HPO、显式查看正式
+  // run、发起新验证或新的正式训练都会使之一变；仅比较 study_id 字符串不足以
+  // 判定，因为切走再切回同一研究仍是另一个关注对象。
+  function bumpVerificationToken() {
+    state.verificationToken += 1;
+    return state.verificationToken;
+  }
+
+  function isVerificationFocusCurrent(token, studyId) {
+    return token === state.verificationToken && state.studyId === studyId;
+  }
+
+  function restoreVerification() {
+    var raw = null;
+    try { raw = window.localStorage.getItem(VERIFICATION_KEY); } catch (err) { raw = null; }
+    if (!raw) return;
+    var obj = null;
+    try { obj = JSON.parse(raw); } catch (err) { obj = null; }
+    if (obj && isRuntimeRunId(obj.run_id) &&
+        typeof obj.study_id === 'string' && /^hpo_[0-9a-f]{32}$/.test(obj.study_id)) {
+      state.verificationRunId = obj.run_id;
+      state.verificationStudyId = obj.study_id;
+    } else {
+      forgetVerification();
+    }
+  }
+
   // ── mode switching ───────────────────────────────────────────────
 
+  // 只记住“上次选择的模式”，不保存任何任务/分析内容。范围是当前浏览器
+  // origin 对应的单实例单项目；刷新后由服务端状态决定任务是否真实存在，
+  // 这里只恢复选择器与区域可见性。
+  var MODE_KEY = 'autoTune.selectedMode';
+  var MODES = ['dry_run', 'keep_params', 'hpo', 'full'];
+
+  function rememberMode(mode) {
+    try {
+      if (MODES.indexOf(mode) >= 0) window.localStorage.setItem(MODE_KEY, mode);
+    } catch (err) { /* storage disabled: mode restore is optional */ }
+  }
+
+  function restoreMode() {
+    var stored = null;
+    try { stored = window.localStorage.getItem(MODE_KEY); } catch (err) { stored = null; }
+    var sel = $('tuningModeSelect');
+    if (!sel) return;
+    if (stored && MODES.indexOf(stored) >= 0) {
+      sel.value = stored;
+      return;
+    }
+    if (stored) {
+      try { window.localStorage.removeItem(MODE_KEY); } catch (err) { /* ignore */ }
+    }
+  }
+
   window.onTuningModeChange = function (mode) {
+    rememberMode(mode);
     var isHpo = mode === 'hpo';
     var hpoOnly = document.querySelectorAll('.hpo-only');
     for (var i = 0; i < hpoOnly.length; i++) {
@@ -333,7 +434,9 @@
       refreshRound(state.studyId, true);
     } else {
       stopPolling();
-      // 离开 HPO：其它三模式继续使用原有的全局最近有效训练投影
+      // 离开 HPO：验证运行的监控归属随之释放，其它三模式继续使用原有的
+      // 全局最近有效训练投影。
+      clearVerification();
       if (typeof window.restoreTrainingMonitorBaseline === 'function') {
         window.restoreTrainingMonitorBaseline();
       }
@@ -378,13 +481,29 @@
     exportButtonLabel();
     var watch = ['hpoSnapshotSelect', 'hpoSampler', 'hpoEvaluationMode',
                  'hpoBudget', 'hpoEpochs', 'hpoSeed', 'hpoBatch', 'hpoImgsz',
-                 'hpoDevice', 'hpoTimeout', 'hpoFormalEpochs'];
+                 'hpoDevice', 'hpoTimeout'];
     for (var i = 0; i < watch.length; i++) {
       var el = $(watch[i]);
       if (el) {
         el.addEventListener('change', updateDraftReadouts);
         el.addEventListener('input', updateDraftReadouts);
       }
+    }
+    // 正式训练条件：用户一旦改动即视为手动确认，后续列表刷新不得覆盖。
+    var formalWatch = ['hpoFormalEpochs', 'hpoFormalImgsz', 'hpoFormalBatch'];
+    for (var j = 0; j < formalWatch.length; j++) {
+      var fel = $(formalWatch[j]);
+      if (fel) {
+        fel.addEventListener('change', updateFormalSummary);
+        fel.addEventListener('input', updateFormalSummary);
+      }
+    }
+    var formalModelSelect = $('hpoFormalModel');
+    if (formalModelSelect) {
+      formalModelSelect.addEventListener('change', function () {
+        state.formalModelTouched = true;
+        updateFormalSummary();
+      });
     }
     var modelSelect = $('hpoModelSelect');
     if (modelSelect) {
@@ -402,8 +521,14 @@
     if (trustCheckbox) {
       trustCheckbox.addEventListener('change', renderExportControls);
     }
+    restoreMode();
+    // 同条件验证的监控归属要在进入 HPO / 恢复研究之前恢复，否则正式运行
+    // 的权威投影会在首轮刷新时把监控抢回去。
+    restoreVerification();
     var sel = $('tuningModeSelect');
     if (sel) window.onTuningModeChange(sel.value);
+    // 模式/区域可见性恢复完成后，再由服务端只读恢复当前 LLM 调优任务。
+    if (typeof window.initTuningRecovery === 'function') window.initTuningRecovery();
     // 受控权重库列表在首屏取一次：直接训练与 HPO 共用同一份选项来源
     window.refreshModelLibrary();
   });
@@ -634,31 +759,33 @@
     if (wanted) select.value = wanted;
   }
 
+  // Most recent controlled-library rows (read-only cache for default binding).
+  var _lastModelRows = [];
+
   // 列表读取失败绝不清空既有合法选项：失败只提示，不改变当前选择。
   function loadModelLibrary() {
     var hpoSelect = $('hpoModelSelect');
     var trainSelect = $('trainModelSelect');
     var librarySelect = $('libraryModelSelect');
-    var previousHpo = hpoSelect ? hpoSelect.value : '';
-    var previousTrain = trainSelect ? trainSelect.value : '';
-    var previousLibrary = librarySelect ? librarySelect.value : '';
     return api('/api/models', {}).then(function (res) {
       if (!res.ok) {
         setModelUploadStatus(T('listUnavailable'), true);
         return null;
       }
       var rows = (res.body && res.body.models) || [];
-      if (hpoSelect) {
-        fillWeightSelect(hpoSelect, rows, T('selectPlaceholder'));
-        if (previousHpo) hpoSelect.value = previousHpo;
-      }
-      if (trainSelect) {
-        fillWeightSelect(trainSelect, rows, T('selectPlaceholder'));
-        if (previousTrain) trainSelect.value = previousTrain;
-      }
-      if (librarySelect) {
-        fillWeightSelect(librarySelect, rows, T('selectPlaceholder'));
-        if (previousLibrary) librarySelect.value = previousLibrary;
+      _lastModelRows = rows;
+      // fillWeightSelect 在**响应到达时**读取 select.value：用户在请求在途期间
+      // 做出的新选择因此不会被这轮刷新覆盖（迟到响应无权改写当前选择）。
+      if (hpoSelect) fillWeightSelect(hpoSelect, rows, T('selectPlaceholder'));
+      if (trainSelect) fillWeightSelect(trainSelect, rows, T('selectPlaceholder'));
+      if (librarySelect) fillWeightSelect(librarySelect, rows, T('selectPlaceholder'));
+      // 正式训练模型选择器：默认目标 m（受控库存在同名权重时选中），用户手动
+      // 选择后任何刷新都不得覆盖。
+      var formalSelect = $('hpoFormalModel');
+      if (formalSelect) {
+        fillWeightSelect(formalSelect, rows, T('inheritStudyWeight'));
+        applyFormalModelDefault(rows);
+        updateFormalSummary();
       }
       setModelUploadStatus('');
       renderModelSummary();
@@ -681,6 +808,71 @@
 
   window.hpoLoadLocalModels = function () {
     return window.refreshModelLibrary();
+  };
+
+  // ── 普通训练默认初始权重：服务端权威绑定 ─────────────────────────
+  //
+  // 受控列表异步加载完成后，按 project.model → training.model → 统一
+  // yolov8m.pt 的既有优先级选中真实 model_id。缺失/非法只如实提示，绝不
+  // 换成别的权重、不下载、也不伪造 ID。用户自己选过的权重永远优先；每条
+  // 响应带代号，迟到响应不得覆盖更新的选择。
+  var _trainDefaultBinding = {seq: 0, autoApplied: ''};
+
+  function setTrainModelHint(text, isError) {
+    var el = $('trainModelHint');
+    if (!el) return;
+    el.textContent = text || '';
+    el.style.color = isError ? 'var(--destructive)' : 'var(--text-muted)';
+  }
+
+  function trainDefaultReasonText(reasonCode) {
+    if (reasonCode === 'MODEL_CONFIG_INVALID') return T('trainDefaultInvalid');
+    if (reasonCode === 'MODEL_MISSING') return T('trainDefaultMissing');
+    return T('trainDefaultUnavailable');
+  }
+
+  window.hpoBindTrainingDefaultModel = function () {
+    var select = $('trainModelSelect');
+    if (!select) return Promise.resolve(null);
+    var current = String(select.value || '');
+    // 用户明确选择过（不是本函数上一次自动绑定的值）就不再改写。
+    if (current && current !== _trainDefaultBinding.autoApplied) {
+      return Promise.resolve(null);
+    }
+    var seq = ++_trainDefaultBinding.seq;
+    return api('/api/training/defaults', {}).then(function (res) {
+      if (seq !== _trainDefaultBinding.seq) return null;   // 已被更新的请求取代
+      var target = $('trainModelSelect');
+      if (!target) return null;
+      var now = String(target.value || '');
+      if (now && now !== _trainDefaultBinding.autoApplied) return null;  // 用户改选
+      if (!res.ok || !res.body) {
+        setTrainModelHint(T('trainDefaultUnavailable'), true);
+        return null;
+      }
+      var model = (res.body && res.body.model) || {};
+      if (model.available && model.model_id) {
+        var id = String(model.model_id);
+        if (!selectOptionByValue(target, id)) {
+          var opt = option(id, String(model.name || id));
+          opt.setAttribute('data-name', String(model.name || id));
+          target.appendChild(opt);
+          target.value = id;
+        }
+        _trainDefaultBinding.autoApplied = id;
+        setTrainModelHint(
+          T('trainDefaultBound') + (model.name ? T('labelSeparator') + model.name : ''),
+          false);
+        return id;
+      }
+      _trainDefaultBinding.autoApplied = '';
+      setTrainModelHint(trainDefaultReasonText(model.reason_code), true);
+      return null;
+    }).catch(function () {
+      if (seq !== _trainDefaultBinding.seq) return null;
+      setTrainModelHint(T('trainDefaultUnavailable'), true);
+      return null;
+    });
   };
 
   function setModelUploadStatus(text, isError) {
@@ -1009,7 +1201,7 @@
   // ── 服务端权威默认绑定（少让用户选）─────────────────────────────
   //
   // 默认数据快照 = 当前数据集已登记且有效的绑定；默认权重 = 当前 project/training
-  // 配置里的合法本地 .pt（缺失才回退既有 yolov8n.pt）。无法可靠绑定时只提示用户
+  // 配置里的合法本地 .pt（缺失才回退统一的 yolov8m.pt 默认值）。无法可靠绑定时只提示用户
   // 确认选择，绝不自动换数据/模型。只在首次加载时应用，不覆盖用户后续输入。
   window.hpoLoadDefaults = function () {
     return api('/api/hpo/defaults', {}).then(function (res) {
@@ -1056,18 +1248,29 @@
     if (state.defaultsApplied) return;
     var search = payload.search || {};
     var formal = payload.formal || {};
+    state.formalTarget = payload.formal_target || null;
     setValue('hpoSampler', search.sampler, true);
     setValue('hpoEvaluationMode', search.evaluation_mode, true);
     setValue('hpoBudget', search.budget);
     setValue('hpoEpochs', search.epochs);
+    setValue('hpoTrainRatio', search.train_ratio_percent);
     setValue('hpoSeed', search.seed);
     setValue('hpoTimeout', search.timeout_seconds);
     setValue('hpoBatch', search.batch);
     setValue('hpoImgsz', search.imgsz);
     // 只有服务端探测结果与权威默认都到达后才产生可提交的设备值
     renderDeviceOptions(payload.devices, search.device);
-    // 正式训练默认轮数取当前普通训练配置（缺失 100），绝不继承验收研究的 1 轮
-    setValue('hpoFormalEpochs', formal.epochs);
+    // 正式训练默认目标 m/640/16/100（产品目标），绝不继承验收研究的 1 轮；
+    // 模型下拉由受控列表到达后按同名权重选中。
+    var target = payload.formal_target || {};
+    setValue('hpoFormalEpochs',
+             target.epochs == null ? formal.epochs : target.epochs);
+    setValue('hpoFormalImgsz', target.imgsz);
+    setValue('hpoFormalBatch', target.batch);
+    // 两个权威来源到达顺序不固定：模型列表先到时，这里再按服务端目标默认
+    // （通常是 yolov8m.pt）绑定受控 model_id；用户已手动选择则不覆盖。
+    applyFormalModelDefault(_lastModelRows);
+    updateFormalSummary();
     var dataset = payload.dataset || {};
     if (dataset.snapshot && dataset.snapshot.snapshot_id) {
       setValue('hpoSnapshotSelect', dataset.snapshot.snapshot_id, true);
@@ -1272,6 +1475,7 @@
   function validateDraft() {
     var budget = numberField('hpoBudget');
     var epochs = numberField('hpoEpochs');
+    var trainRatio = numberField('hpoTrainRatio');
     var seed = numberField('hpoSeed');
     var batch = numberField('hpoBatch');
     var imgsz = numberField('hpoImgsz');
@@ -1284,6 +1488,9 @@
         ? { field: '评价方式', message: '评价方式必须是全面或快速。' } : null) ||
       rangeError('预算（试验次数）', budget, 1, 100) ||
       rangeError('每次训练轮数', epochs, 1, 1000) ||
+      rangeError('探索数据比例（%）', trainRatio, 10, 100) ||
+      (trainRatio.value != null && !Number.isInteger(trainRatio.value)
+        ? { field: '探索数据比例（%）', message: '探索数据比例必须是整数。' } : null) ||
       rangeError('种子', seed, 0, 2147483647) ||
       rangeError('Batch', batch, 1, 256) ||
       rangeError('图像尺寸', imgsz, 32, 2048) ||
@@ -1323,6 +1530,7 @@
       evaluation_mode: $('hpoEvaluationMode').value,
       budget: numberField('hpoBudget').value,
       epochs: numberField('hpoEpochs').value,
+      train_ratio_percent: numberField('hpoTrainRatio').value,
       seed: numberField('hpoSeed').value,
       batch: numberField('hpoBatch').value,
       imgsz: numberField('hpoImgsz').value,
@@ -1360,7 +1568,8 @@
       model_id: inputs.model_id,
       study_config: {
         sampler: cfg.sampler, evaluation_mode: cfg.evaluation_mode,
-        budget: cfg.budget, epochs: cfg.epochs, seed: cfg.seed
+        budget: cfg.budget, epochs: cfg.epochs, seed: cfg.seed,
+        train_ratio_percent: cfg.train_ratio_percent
       },
       execution_config: {
         batch: cfg.batch, imgsz: cfg.imgsz, device: cfg.device,
@@ -1754,6 +1963,13 @@
     addRow(tbody, ['评价方式', evaluationLabel(body.evaluation_mode)]);
     addRow(tbody, ['试验次数（包含失败/取消槽）', body.budget]);
     addRow(tbody, ['每次训练轮数', body.study_epochs]);
+    addRow(tbody, ['探索数据比例（%）', body.train_ratio_percent]);
+    if (body.train_subset) {
+      addRow(tbody, ['探索训练样本',
+        (body.train_subset.selected_count == null ? '—' : body.train_subset.selected_count) +
+        ' / ' + (body.train_subset.train_total == null ? '—' : body.train_subset.train_total)]);
+      addRow(tbody, ['验证集', '完整快照验证集（不抽样）']);
+    }
     addRow(tbody, ['Batch', body.batch]);
     addRow(tbody, ['图像尺寸', body.imgsz]);
     addRow(tbody, ['计算设备', body.device]);
@@ -1833,16 +2049,79 @@
     updateFormalSummary();
   }
 
-  // 正式训练主摘要：轮数来自输入框，其余三项来自当前研究的权威执行条件
+  // 正式训练模型默认目标：产品目标 m；受控库存在同名权重时选中它。用户手动
+  // 选择（含显式“沿用研究权重”）后，任何列表刷新都不得覆盖。
+  function applyFormalModelDefault(rows) {
+    var select = $('hpoFormalModel');
+    if (!select || state.formalModelTouched || select.value) return;
+    var target = state.formalTarget || {};
+    var wanted = String(target.model || 'yolov8m.pt');
+    var models = rows || [];
+    for (var i = 0; i < models.length; i++) {
+      var row = models[i] || {};
+      if (!row.model_id || row.available === false) continue;
+      if (String(row.name) === wanted) {
+        select.value = String(row.model_id);
+        return;
+      }
+    }
+    // 默认目标不在受控库：保持“沿用研究权重”，绝不静默换成别的权重。
+  }
+
+  function formalSelectedModelName() {
+    var select = $('hpoFormalModel');
+    if (!select || !select.value) return '';
+    for (var i = 0; i < select.options.length; i++) {
+      if (select.options[i].value === select.value) {
+        return String(select.options[i].getAttribute('data-name') ||
+          select.options[i].textContent || '');
+      }
+    }
+    return '';
+  }
+
+  // 正式训练主摘要：模型/尺寸/batch/轮数来自启动前确认，device 沿用研究冻结值。
   function updateFormalSummary() {
     var epochs = numberField('hpoFormalEpochs').value;
+    var imgsz = numberField('hpoFormalImgsz').value;
+    var batch = numberField('hpoFormalBatch').value;
     var detail = state.detail || {};
-    setText('hpoFormalConditions', 'Batch ' + fmtCount(detail.batch) +
-      '　图像尺寸 ' + fmtCount(detail.imgsz) +
-      '　计算设备 ' + fmtCount(detail.device));
-    setText('hpoFormalSummary', '本次正式训练：epochs=' + fmtCount(epochs) +
-      '　batch=' + fmtCount(detail.batch) + '　imgsz=' + fmtCount(detail.imgsz) +
-      '　device=' + fmtCount(detail.device));
+    var modelName = formalSelectedModelName();
+    setText('hpoFormalConditions', 'Batch ' + fmtCount(batch) +
+      '　图像尺寸 ' + fmtCount(imgsz) +
+      '　计算设备 ' + fmtCount(detail.device) +
+      '（设备沿用研究冻结条件）');
+    var scope = detail.train_subset
+      ? '。研究探索条件：比例 ' + fmtCount(detail.train_ratio_percent) + '%' +
+        '（' + fmtCount(detail.train_subset.selected_count) + '/' +
+        fmtCount(detail.train_subset.train_total) + ' 张训练样本）' +
+        '；本次正式训练使用完整训练集'
+      : '。研究探索条件：完整训练集';
+    var diffs = [];
+    if (modelName && detail.model_display && modelName !== detail.model_display) {
+      diffs.push('model ' + detail.model_display + ' → ' + modelName);
+    }
+    if (batch != null && detail.batch != null && String(batch) !== String(detail.batch)) {
+      diffs.push('batch ' + detail.batch + ' → ' + batch);
+    }
+    if (imgsz != null && detail.imgsz != null && String(imgsz) !== String(detail.imgsz)) {
+      diffs.push('imgsz ' + detail.imgsz + ' → ' + imgsz);
+    }
+    var target = state.formalTarget;
+    var targetText = target
+      ? '。产品目标默认 ' + (target.model || 'yolov8m.pt') + '/' + fmtCount(target.imgsz) +
+        '/' + fmtCount(target.batch) + '/' + fmtCount(target.epochs) +
+        '（不静默改动旧研究事实）'
+      : '';
+    setText('hpoFormalSummary', '本次正式训练（完整训练集）：model=' +
+      (modelName || detail.model_display || '沿用研究权重') +
+      '　epochs=' + fmtCount(epochs) +
+      '　batch=' + fmtCount(batch) + '　imgsz=' + fmtCount(imgsz) +
+      '　device=' + fmtCount(detail.device) + scope +
+      (diffs.length
+        ? '。相对研究探索条件：' + diffs.join('；')
+        : '。模型/尺寸/batch/轮数可在启动前确认') +
+      targetText + '。');
   }
   window.hpoUpdateFormalSummary = updateFormalSummary;
 
@@ -1901,7 +2180,7 @@
     setHidden($('hpoBestBody'), false);
     var badge = $('hpoBestBadge');
     if (badge) {
-      badge.textContent = '排名第一 · 试验 ' + best.trial_display_number;
+      badge.textContent = '排名第一 · 候选参数 · 试验 ' + best.trial_display_number;
       badge.classList.remove('hidden');
     }
     // 综合分数必须与其评价模式、组成指标一起展示，绝不标成单独的 mAP50-95
@@ -1910,7 +2189,12 @@
       '　综合分数 ' + (best.value == null ? '—' : Number(best.value).toFixed(4)) +
       '　组成指标：' + metricsText(best.metrics) +
       '　最佳指标所在轮次 ' + (best.epoch == null ? '—' : best.epoch) +
-      '　来源试验 ' + best.trial_display_number);
+      '　来源试验 ' + best.trial_display_number +
+      (body && body.train_subset
+        ? '　探索数据比例 ' + body.train_ratio_percent + '%（' +
+          body.train_subset.selected_count + '/' + body.train_subset.train_total +
+          ' 张训练样本；验证集完整）。这是候选参数，不是全量训练集最优。'
+        : '　全量训练集探索'));
     var tbody = $('hpoBestParamsBody');
     clearChildren(tbody);
     for (var i = 0; i < SEARCH_KEYS.length; i++) {
@@ -1982,6 +2266,15 @@
   // 正式训练“打开结果文件夹”：只提交当前页面的完整 studyId 与当前行的 train_name，
   // 目标目录一律由服务端从受控 detect 根重建（客户端不发任何路径）。每条记录的状态
   // 互相独立，迟到/切换研究后的响应不得改写当前研究的提示。
+  function formalStopEntry(trainName) {
+    if (!state.formalStops) state.formalStops = {};
+    var key = String(trainName || '');
+    if (!state.formalStops[key]) {
+      state.formalStops[key] = { pending: false, hint: '', runId: null };
+    }
+    return state.formalStops[key];
+  }
+
   function formalFolderEntry(trainName) {
     if (!state.formalFolders) state.formalFolders = {};
     var key = String(trainName == null ? '' : trainName);
@@ -2035,7 +2328,20 @@
 
   function validateFormal() {
     var epochs = numberField('hpoFormalEpochs');
-    return rangeError('训练轮数', epochs, 1, 1000);
+    var imgsz = numberField('hpoFormalImgsz');
+    var batch = numberField('hpoFormalBatch');
+    var confirmed = $('hpoFormalConfirm');
+    var error = rangeError('训练轮数', epochs, 1, 1000) ||
+      rangeError('图像尺寸', imgsz, 32, 2048) ||
+      rangeError('Batch', batch, 1, 256);
+    if (error) return error;
+    if (imgsz.value % 32 !== 0) {
+      return { field: '图像尺寸', message: '图像尺寸必须是 32 的整数倍。' };
+    }
+    return (!confirmed || !confirmed.checked
+      ? { field: '正式训练确认',
+          message: '请先确认本次正式训练的模型、尺寸、batch 与轮数。' }
+      : null);
   }
 
   window.hpoStartFormalTraining = function () {
@@ -2051,16 +2357,19 @@
     var studyId = state.studyId;
     var generation = state.selection;
     var trialId = state.best.trial_id;
-    // batch/imgsz/device 一律取自当前研究的权威状态投影；服务端仍会逐项比对
-    // execution 事实，任何失配都零启动拒绝。前端绝不提供这三项的编辑入口。
+    // 本次确认的模型/尺寸/batch/轮数进入请求；device 仍取自研究的权威执行
+    // 条件。服务端会重新解析受控模型、校验范围与候选参数适用性，任何失配都
+    // 零启动拒绝。model_id 为空表示沿用研究绑定的初始权重。
     var detail = state.detail || {};
+    var modelSelect = $('hpoFormalModel');
     var body = {
       trial_id: trialId,
       training_config: {
         epochs: numberField('hpoFormalEpochs').value,
-        batch: detail.batch,
-        imgsz: detail.imgsz,
-        device: detail.device
+        batch: numberField('hpoFormalBatch').value,
+        imgsz: numberField('hpoFormalImgsz').value,
+        device: detail.device,
+        model_id: (modelSelect && modelSelect.value) ? modelSelect.value : null
       }
     };
     disable($('hpoFormalBestBtn'), true, '正在提交…');
@@ -2069,14 +2378,25 @@
         if (!isCurrentSelection(generation, studyId)) return;  // 旧提交不覆盖新选择
         disable($('hpoFormalBestBtn'), false, '使用最佳参数正式训练');
         if (res.status === 202) {
+          // 新的正式训练成为当前关注对象：释放上一验证运行的监控归属。
+          clearVerification();
           // 202 = 已接受但尚未完成：明确区分“接受/运行/完成”，不当作完成
           state.watchFormal = true;
           state.formalRunName = res.body.train_name;
+          var acceptedModel = (res.body.model && res.body.model.name) ||
+            res.body.training_config.model ||
+            (res.body.training_config.model_id ? '受控权重' : '沿用研究权重');
+          var acceptedDiffs = (res.body.differences &&
+            Object.keys(res.body.differences).length)
+            ? '　相对研究探索条件：' + Object.keys(res.body.differences).join('、')
+            : '';
           setText('hpoFormalStatus', '已接受（尚未完成）：训练编号 ' + res.body.train_name +
-            '　本次条件 epoch=' + res.body.training_config.epochs +
+            '　本次条件 model=' + acceptedModel +
+            '、epoch=' + res.body.training_config.epochs +
             '、batch=' + res.body.training_config.batch +
             '、imgsz=' + res.body.training_config.imgsz +
             '、device=' + res.body.training_config.device +
+            acceptedDiffs +
             '；进度在下方正式训练监控中显示。');
           // 202 后立即绑定完整 runtime UUID 并订阅监控；JSON 历史 ID 绝不使用。
           // 只在身份真正变化时订阅：关联结果的权威投影若先到，绝不重复订阅。
@@ -2109,21 +2429,139 @@
       });
   };
 
+  // 同条件验证：这是本页发起的一次**普通训练**。启动接口回传的是该 run 的
+  // 真实事件流，必须从中读出本次 runtime 身份并立即接管共享监控——否则监控
+  // 仍停留在上一正式 run，用户会看到旧日志/模型/指标。身份一旦确认就断开
+  // 启动流，改由 locateTrainingRun 用同一身份重连（服务端断流不取消训练）。
   window.hpoStartVerification = function () {
     if (!state.studyId || !state.best) return;
-    var body = { source_hpo: { study_id: state.studyId, trial_id: state.best.trial_id } };
+    var studyId = state.studyId;
+    // 本次启动请求的归属代号：只有它仍是当前关注对象时，迟到回调才有权改
+    // UI/state/storage/监控。切换研究、离开 HPO、显式查看正式 run、发起新
+    // 验证都会使代号变化，仅比较 study_id 不足以覆盖 A→B→A。
+    var token = bumpVerificationToken();
+    var btn = $('hpoVerifyBtn');
+    var originalLabel = btn ? btn.textContent : null;
+    var body = { source_hpo: { study_id: studyId, trial_id: state.best.trial_id } };
     setText('hpoVerifyHint', '正在以相同条件提交一次普通训练验证…');
+    disable(btn, true, '正在提交…');
+    var claimed = false;
+
+    function isCurrent() {
+      return isVerificationFocusCurrent(token, studyId);
+    }
+
+    // 只结束响应读取，不终止后台训练：服务端已接受的训练独立运行，cancel
+    // 仅关闭本次流。真实浏览器里 cancel() 返回 Promise，拒绝必须被吞掉，
+    // 否则旧流会产生未处理的拒绝。
+    function safeCancel(reader) {
+      if (!reader || typeof reader.cancel !== 'function') return;
+      try {
+        var pending = reader.cancel();
+        if (pending && typeof pending.catch === 'function') pending.catch(function () {});
+      } catch (err) { /* ignore */ }
+    }
+
+    function restoreButton() {
+      disable(btn, false, originalLabel == null ? undefined : originalLabel);
+    }
+
+    function claim(runId) {
+      if (!isCurrent()) return;
+      claimed = true;
+      state.verificationRunId = runId;
+      state.verificationStudyId = studyId;
+      state.monitorRunId = runId;
+      rememberVerification(studyId, runId);
+      restoreButton();
+      setText('hpoVerifyHint', '同条件验证训练运行中：' + shortRuntimeId(runId) +
+        '（下方监控显示本次运行）。');
+      if (typeof window.locateTrainingRun === 'function') {
+        window.locateTrainingRun(runId);
+      }
+      // 用户刚启动的验证运行正在跑：徽章/停止按钮立即收敛到“运行中”，
+      // 不保留上一正式 run 的终态外观。
+      if (typeof window.renderRunState === 'function') {
+        window.renderRunState({ status: 'running', running: true });
+      }
+    }
+
+    function scan(reader) {
+      var decoder = new TextDecoder();
+      var buffer = '';
+      function onBlock(block) {
+        var lines = block.split('\n');
+        for (var i = 0; i < lines.length; i++) {
+          if (lines[i].indexOf('data:') !== 0) continue;
+          var payload = lines[i].slice(5).trim();
+          if (!payload) continue;
+          var ev = null;
+          try { ev = JSON.parse(payload); } catch (err) { continue; }
+          if (!claimed && ev && isRuntimeRunId(ev.run_id)) claim(ev.run_id);
+        }
+      }
+      function pump() {
+        return reader.read().then(function (result) {
+          if (!isCurrent()) {
+            // 归属已变：旧流可安全结束读取，但绝不改 UI/state/storage/监控，
+            // 也绝不终止后台任务。EOF、事件、读取失败都走同一归属规则。
+            safeCancel(reader);
+            return;
+          }
+          if (result.done) {
+            if (!claimed) {
+              restoreButton();
+              setText('hpoVerifyHint',
+                '验证训练事件流已结束但未取得运行身份，请在训练监控/历史中确认，未改写最佳结果。');
+            }
+            return;
+          }
+          buffer += decoder.decode(result.value, { stream: true });
+          var idx;
+          while ((idx = buffer.indexOf('\n\n')) >= 0) {
+            var block = buffer.slice(0, idx);
+            buffer = buffer.slice(idx + 2);
+            onBlock(block);
+          }
+          if (claimed) {
+            // 已按身份接管监控：关闭启动流，避免同一 run 上的第二条订阅。
+            safeCancel(reader);
+            return;
+          }
+          return pump();
+        });
+      }
+      return pump();
+    }
+
     fetch('/api/training/start', {
       method: 'POST',
       headers: { 'Content-Type': 'application/json' },
       body: JSON.stringify(body)
     }).then(function (resp) {
-      if (resp.ok) {
-        setText('hpoVerifyHint', '同条件验证训练已提交，请到训练监控查看（该入口保持原固定配置验证契约）。');
-      } else {
-        setText('hpoVerifyHint', '验证启动失败，请在训练监控或历史中确认；系统未修改最佳结果。');
+      if (!isCurrent()) {
+        // 请求返回时用户已切换关注对象：结束读取，绝不改新对象的界面/
+        // 监控/存储；后台已接受的训练不受影响。
+        if (resp && resp.body && typeof resp.body.getReader === 'function') {
+          safeCancel(resp.body.getReader());
+        }
+        return;
       }
+      if (!resp.ok) {
+        restoreButton();
+        setText('hpoVerifyHint', '验证启动失败，请在训练监控或历史中确认；系统未修改最佳结果。');
+        return;
+      }
+      if (!resp.body || typeof resp.body.getReader !== 'function') {
+        restoreButton();
+        setText('hpoVerifyHint', '验证请求已接受但没有可读取的运行事件流，请在训练监控中确认。');
+        return;
+      }
+      return scan(resp.body.getReader());
     }).catch(function () {
+      if (!isCurrent()) return;  // 归属已变：旧请求的失败无权改写新关注对象
+      if (claimed) return;       // 已接管监控：启动流断开不是失败，训练仍在后台运行
+      restoreButton();
       setText('hpoVerifyHint', '验证请求结果未知，请在历史/训练监控中确认是否已启动。');
     });
   };
@@ -2148,6 +2586,56 @@
   }
   window.hpoRefreshFormalRuns = function () {
     return refreshFormalRuns(state.selection);
+  };
+
+  // 只停止这一条正式训练：提交的是它自己的 runtime 身份，服务端会拒绝对
+  // 不上当前 manual 运行的请求。响应迟到/已切换研究时丢弃，不覆盖新运行。
+  window.hpoStopFormalRun = function (trainName, runtimeRunId) {
+    var entry = formalStopEntry(trainName);
+    if (entry.pending) return;
+    if (!isRuntimeRunId(runtimeRunId)) {
+      entry.hint = '缺少可核验的运行身份，未发起停止。';
+      refreshFormalRuns(state.selection);
+      return;
+    }
+    if (typeof window.confirm === 'function' &&
+        !window.confirm('将只停止这次正式训练（' + trainName +
+          '），不会停止整个研究或其他任务。确认继续？')) {
+      return;
+    }
+    var studyId = state.studyId;
+    entry.pending = true;
+    entry.runId = runtimeRunId;
+    entry.hint = '';
+    refreshFormalRuns(state.selection);
+    fetch('/api/training/stop', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({ run_id: runtimeRunId })
+    }).then(function (resp) {
+      return resp.json().then(function (body) {
+        return { ok: resp.ok, body: body || {} };
+      });
+    }).then(function (res) {
+      // 迟到响应：研究已切换或该记录已换成另一次运行 → 丢弃。
+      if (state.studyId !== studyId || entry.runId !== runtimeRunId) return;
+      entry.pending = false;
+      if (res.ok && res.body.status_message === 'cancelled') {
+        entry.hint = '已取消（服务端终态确认）';
+      } else if (res.ok) {
+        entry.hint = '服务端终态：' + (res.body.status_message || 'unknown') +
+          '（未按已取消展示）';
+      } else {
+        entry.hint = '停止失败：' + (res.body.error_code || 'STOP_FAILED') +
+          '，可重试或刷新。';
+      }
+      refreshFormalRuns(state.selection);
+    }).catch(function () {
+      if (state.studyId !== studyId || entry.runId !== runtimeRunId) return;
+      entry.pending = false;
+      entry.hint = '停止请求结果未知，请刷新确认；未显示为已取消。';
+      refreshFormalRuns(state.selection);
+    });
   };
 
   function setFormalRunsMessage(text) {
@@ -2185,6 +2673,17 @@
   //   * 每次权威投影到达都要按该身份刷新状态徽章与可用结果，即使身份没变。
   // 因此“身份相同”只能表示“不需要重新订阅”，绝不表示“不需要收敛状态”。
   function syncFormalMonitor(runs) {
+    // 本页发起的同条件验证运行拥有监控：正式运行轮询（含迟到响应）不得把
+    // 旧的正式 run 抢回监控。首次进入/刷新恢复时按验证身份订阅一次即可。
+    if (state.verificationRunId) {
+      if (state.monitorRunId !== state.verificationRunId) {
+        state.monitorRunId = state.verificationRunId;
+        if (typeof window.locateTrainingRun === 'function') {
+          window.locateTrainingRun(state.verificationRunId);
+        }
+      }
+      return;
+    }
     var target = null;
     var targetRun = null;
     for (var i = 0; i < runs.length; i++) {
@@ -2331,6 +2830,10 @@
       monitor.disabled = !active || !run.runtime_run_id;
       monitor.addEventListener('click', (function (runtimeId) {
         return function () {
+          // 用户显式查看某条正式训练：释放验证运行的监控归属，否则下一轮
+          // 正式运行轮询会按验证身份把监控抢回去。
+          clearVerification();
+          state.monitorRunId = isRuntimeRunId(runtimeId) ? runtimeId : null;
           // 定位到这条 run 的事件流，而不是跳通用页面让用户再找
           if (typeof window.locateTrainingRun === 'function') {
             window.locateTrainingRun(runtimeId);
@@ -2338,6 +2841,37 @@
         };
       })(run.runtime_run_id));
       actions.appendChild(monitor);
+
+      // 就地停止：只在“这条正式训练仍在运行”时出现，且必须携带它的 runtime
+      // 身份；完成后不再显示。请求在飞时禁用，避免重复提交。
+      var stopState = formalStopEntry(run.train_name);
+      if (stopState.runId && stopState.runId !== run.runtime_run_id) {
+        stopState.runId = null;
+        stopState.pending = false;
+        stopState.hint = '';
+      }
+      if (active) {
+        var stopBtn = document.createElement('button');
+        stopBtn.type = 'button';
+        stopBtn.className = 'btn btn-sm';
+        stopBtn.style.marginLeft = '6px';
+        stopBtn.textContent = stopState.pending ? '正在停止…' : '停止训练';
+        stopBtn.disabled = stopState.pending || !run.runtime_run_id;
+        if (!run.runtime_run_id) {
+          stopBtn.title = '该记录缺少可核验的运行身份，无法安全停止。';
+        }
+        stopBtn.addEventListener('click', (function (name, runtimeId) {
+          return function () { window.hpoStopFormalRun(name, runtimeId); };
+        })(run.train_name, run.runtime_run_id));
+        actions.appendChild(stopBtn);
+      }
+      if (stopState.hint) {
+        var stopHint = document.createElement('span');
+        stopHint.className = 'text-muted';
+        stopHint.style.marginLeft = '6px';
+        stopHint.textContent = stopState.hint;
+        actions.appendChild(stopHint);
+      }
 
       // “查看结果”只认权威实验详情身份：传入 JSON 历史 ID 会直接 404。
       var results = document.createElement('button');
@@ -2402,6 +2936,16 @@
           ? '最终 best.pt 不可用' : '最终 best.pt 尚未生成';
         actions.appendChild(pending);
       }
+      // 刷新入口始终保留（停止失败或状态存疑时可手动收敛）。
+      var refreshOne = document.createElement('button');
+      refreshOne.type = 'button';
+      refreshOne.className = 'btn btn-sm';
+      refreshOne.style.marginLeft = '6px';
+      refreshOne.textContent = '刷新';
+      refreshOne.addEventListener('click', function () {
+        refreshFormalRuns(state.selection);
+      });
+      actions.appendChild(refreshOne);
       line.appendChild(actions);
       box.appendChild(line);
     }

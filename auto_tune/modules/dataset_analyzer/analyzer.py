@@ -6,10 +6,13 @@ Supports two directory layouts:
 """
 
 import os
-import glob
 import datetime
+from pathlib import Path
+
 import cv2
 import numpy as np
+
+from auto_tune.modules.dataset_audit import DatasetAuditError, scan_dataset_audit
 from .image_quality import analyze_image
 from .bbox_geometry import (
     parse_yolo_label, compute_bbox_size_stats, compute_aspect_ratio_range,
@@ -18,57 +21,21 @@ from .bbox_geometry import (
 from .class_stats import compute_class_distribution, compute_class_balance
 from .feature_cluster import extract_features as _extract_features, cluster_outliers
 
-IMAGE_EXTENSIONS = {".jpg", ".jpeg", ".png", ".bmp", ".tif", ".tiff", ".webp"}
+def _norm_path(path) -> str:
+    return os.path.normcase(os.path.abspath(str(path)))
 
 
-def _is_image(path: str) -> bool:
-    """Check if file has an image extension."""
-    return os.path.splitext(path)[1].lower() in IMAGE_EXTENSIONS
-
-
-def _detect_layout(dataset_dir: str) -> tuple[str, bool]:
-    """Detect layout type and return (actual_dataset_dir, is_flat)."""
-    if os.path.isdir(os.path.join(dataset_dir, "images", "train")):
-        return os.path.join(dataset_dir, "images", "train"), False
-    if os.path.isdir(os.path.join(dataset_dir, "images")):
-        return os.path.join(dataset_dir, "images"), False
-    return dataset_dir, True
-
-
-def _gather_flat(dataset_dir: str) -> tuple[list[str], dict[str, str | None]]:
-    """In flat layout, gather images and match .txt labels by filename stem.
-
-    Returns:
-        img_paths: sorted image file paths.
-        label_map: dict mapping image stem -> label path, or None if no .txt.
-    """
-    img_paths = []
-    txt_stems = set()
-
-    for fname in os.listdir(dataset_dir):
-        fpath = os.path.join(dataset_dir, fname)
-        if not os.path.isfile(fpath):
-            continue
-        stem, ext = os.path.splitext(fname)
-        if _is_image(fname):
-            img_paths.append(fpath)
-        elif ext.lower() == ".txt":
-            txt_stems.add(stem)
-
-    img_paths.sort()
-    label_map = {}
-    for path in img_paths:
-        stem = os.path.splitext(os.path.basename(path))[0]
-        label_map[stem] = os.path.join(dataset_dir, stem + ".txt") if stem in txt_stems else None
-    return img_paths, label_map
-
-
-def _get_image_size(img_path: str):
-    """Read actual image dimensions. Returns (w, h) or None."""
-    img = cv2.imread(str(img_path))
-    if img is None:
-        return None
-    return img.shape[1], img.shape[0]
+def _audit_error(message: str, audit_summary: dict | None = None) -> dict:
+    return {
+        "error": message,
+        "error_code": "DATASET_AUDIT_FAILED",
+        "total_images": 0,
+        "label_audit": audit_summary or {
+            "total_images": 0, "usable_images": 0, "skipped_images": 0,
+            "background_images": 0, "duplicate_rows": 0,
+        },
+        "label_audit_skipped": [],
+    }
 
 
 def analyze_dataset(dataset_dir: str, data_yaml: dict, config: dict) -> dict:
@@ -84,59 +51,56 @@ def analyze_dataset(dataset_dir: str, data_yaml: dict, config: dict) -> dict:
     Returns:
         JSON-serializable dict per spec Section 3.3.
     """
-    actual_dir, is_flat = _detect_layout(dataset_dir)
     class_names = {int(k): v for k, v in data_yaml.get("names", {}).items()}
 
-    # Gather files based on layout
-    if is_flat:
-        img_paths, label_map = _gather_flat(actual_dir)
-        label_files = [p for p in label_map.values() if p is not None]
-        img_by_stem = {os.path.splitext(os.path.basename(p))[0]: p for p in img_paths}
-    else:
-        img_paths = sorted(glob.glob(os.path.join(actual_dir, "*.*")))
-        img_paths = [p for p in img_paths if _is_image(p)]
-        label_dir = os.path.join(dataset_dir, "labels")
-        if os.path.isdir(os.path.join(label_dir, "train")):
-            label_dir = os.path.join(label_dir, "train")
-        label_files = sorted(glob.glob(os.path.join(label_dir, "*.txt")))
-        img_by_stem = {}
-        label_map = {}
+    # The official 8.3.253 audit is the single source of truth for which
+    # samples analysis, snapshot, and training would use.
+    try:
+        audit = scan_dataset_audit(dataset_dir, class_names)
+    except (DatasetAuditError, OSError, ValueError) as exc:
+        return _audit_error(str(exc))
 
-    if not img_paths:
-        return {"error": "No images found", "total_images": 0}
+    if audit.total_images == 0:
+        return {
+            "error": "未找到可读取的图片，无法分析或训练",
+            "error_code": "DATASET_NO_IMAGES",
+            "total_images": 0,
+            "label_audit": audit.summary(),
+            "label_audit_skipped": [],
+        }
 
-    # --- Label coverage breakdown (flat mode only has accurate counts) ---
-    if is_flat:
-        with_labels = empty_labels = 0
-        for txt_path in label_map.values():
-            if txt_path is None:
-                continue
-            with open(txt_path, encoding="utf-8") as f:
-                if f.read().strip():
-                    with_labels += 1
-                else:
-                    empty_labels += 1
-        without_labels = len(img_paths) - with_labels - empty_labels
-        label_coverage = {
-            "total_images": len(img_paths),
-            "with_labels": with_labels,
-            "empty_labels": empty_labels,
-            "without_labels": without_labels,
-            "label_rate": round(with_labels / len(img_paths), 4),
+    usable = [s for s in audit.samples if s.ok]
+    if not usable:
+        return {
+            "error": "所有图片均未通过官方标注审核，无法训练",
+            "error_code": "DATASET_NO_USABLE_IMAGES",
+            "total_images": 0,
+            "label_audit": audit.summary(),
+            "label_audit_skipped": audit.skipped_details(),
         }
-    else:
-        empty_count = sum(1 for p in label_files if os.path.getsize(p) == 0)
-        label_coverage = {
-            "total_images": len(img_paths),
-            "with_labels": len(label_files) - empty_count,
-            "empty_labels": empty_count,
-            "without_labels": max(0, len(img_paths) - len(label_files)),
-            "label_rate": round((len(label_files) - empty_count) / len(img_paths), 4) if img_paths else 0.0,
-        }
+
+    root = Path(dataset_dir).resolve()
+    img_paths = sorted(str(root / s.relative_image) for s in usable)
+    sized_labels = [s for s in usable if s.relative_label and not s.is_background]
+    label_files = sorted(str(root / s.relative_label) for s in sized_labels)
+    size_by_label = {
+        _norm_path(root / s.relative_label): (s.image_width, s.image_height)
+        for s in sized_labels
+    }
+
+    with_labels = sum(1 for s in usable if not s.is_background)
+    empty_labels = sum(1 for s in usable if s.is_background and s.label_found)
+    without_labels = sum(1 for s in usable if s.is_background and not s.label_found)
+    label_coverage = {
+        "total_images": len(usable),
+        "with_labels": with_labels,
+        "empty_labels": empty_labels,
+        "without_labels": without_labels,
+        "label_rate": round(with_labels / len(usable), 4) if usable else 0.0,
+    }
 
     # Step 1: Image quality analysis (sample-based for speed)
     quality_results = []
-    size_cache = {}
     quality_sample_size = config.get("quality_sample_size", 500)
     sample_size = min(quality_sample_size, len(img_paths))
     rng = np.random.default_rng()
@@ -151,8 +115,6 @@ def analyze_dataset(dataset_dir: str, data_yaml: dict, config: dict) -> dict:
                 blur_threshold=blur_thresh,
                 under_pixel_threshold=under_pixel,
                 over_pixel_threshold=over_pixel))
-            stem = os.path.splitext(os.path.basename(path))[0]
-            size_cache[stem] = (img.shape[1], img.shape[0])
 
     under_ratio_thresh = config.get("under_exposure_ratio_threshold", 0.3)
     over_ratio_thresh = config.get("over_exposure_ratio_threshold", 0.3)
@@ -162,23 +124,14 @@ def analyze_dataset(dataset_dir: str, data_yaml: dict, config: dict) -> dict:
     over_ratio = np.mean([q["over_exposure"] > over_ratio_thresh for q in quality_results]) if quality_results else 0
     low_snr = np.mean([q["snr"] < snr_thresh for q in quality_results]) if quality_results else 0
 
-    # Step 2: Parse labels and compute geometry (use real image dimensions in flat mode)
+    # Step 2: Parse labels and compute geometry (use audited image dimensions)
     default_w = config.get("img_width", 640)
     default_h = config.get("img_height", 640)
     img_area = default_w * default_h
     all_boxes = []
     for label_path in label_files:
-        stem = os.path.splitext(os.path.basename(label_path))[0]
-        if stem in size_cache:
-            img_w, img_h = size_cache[stem]
-        elif is_flat and stem in img_by_stem:
-            size = _get_image_size(img_by_stem[stem])
-            if size:
-                img_w, img_h = size
-                size_cache[stem] = (img_w, img_h)
-            else:
-                img_w, img_h = default_w, default_h
-        else:
+        img_w, img_h = size_by_label.get(_norm_path(label_path), (default_w, default_h))
+        if not img_w or not img_h:
             img_w, img_h = default_w, default_h
         boxes = parse_yolo_label(label_path, img_width=img_w, img_height=img_h)
         all_boxes.extend(boxes)
@@ -254,6 +207,8 @@ def analyze_dataset(dataset_dir: str, data_yaml: dict, config: dict) -> dict:
         "dataset_path": dataset_dir,
         "total_images": len(img_paths),
         "label_coverage": label_coverage,
+        "label_audit": audit.summary(),
+        "label_audit_skipped": audit.skipped_details(),
         "total_annotations": len(all_boxes),
         "class_distribution": class_balance["class_distribution"],
         "class_balance": {

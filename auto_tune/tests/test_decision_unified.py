@@ -959,3 +959,156 @@ def test_llm_analysis_fallback_text_is_html_escaped():
         latest, training=training, llm_analysis=display)
     assert malicious not in html
     assert "&lt;script&gt;alert(1)&lt;/script&gt;" in html
+
+
+# ── Issue 3: prompt/contract conflict + fixed-response budget reproduction ──
+
+
+def _decision_prompt_example() -> dict:
+    import re
+    from auto_tune.modules.agent_engine.decision_agent import build_decision_prompt
+
+    prompt = build_decision_prompt("感知数据：小目标占比高", None)
+    match = re.search(r"```json\s*\n(.*?)\n```", prompt, re.DOTALL)
+    assert match, "decision prompt must show a JSON example"
+    return json.loads(match.group(1))
+
+
+def test_decision_prompt_example_respects_the_three_parameter_budget():
+    """提示词自己的示例必须遵守“合并最多 3 个参数”，否则模型会照着超预算输出。"""
+    example = _decision_prompt_example()
+    combined = {**example["hyperparameter_changes"], **example["training_overrides"]}
+    assert 1 <= len(combined) <= 3
+    assert set(example) == {
+        "diagnosis", "action", "hyperparameter_changes", "training_overrides"}
+
+
+def test_decision_prompt_states_the_combined_limit():
+    from auto_tune.modules.agent_engine.decision_agent import build_decision_prompt
+
+    prompt = build_decision_prompt("感知数据", None)
+    # 约束必须说明“合并计算”，且过拟合规则不得再推荐 4 项
+    assert "合并" in prompt and "最多 3 个" in prompt
+    overfit = re_section(prompt, "规则4", "规则5")
+    assert "3 个参数" in overfit
+
+
+def re_section(text: str, start: str, end: str) -> str:
+    i = text.index(start)
+    j = text.index(end, i)
+    return text[i:j]
+
+
+@pytest.mark.parametrize("changes,overrides", [
+    ({"lr0": 0.002}, {}),                                            # 1
+    ({"lr0": 0.002, "box": 8.0}, {"epochs": 200}),                   # 3 combined
+    ({"lr0": 0.01}, {}),                                             # 默认值/未变值仍按 1 个计
+])
+def test_one_to_three_changes_are_accepted(changes, overrides):
+    raw = json.dumps({
+        "diagnosis": "d", "action": "a",
+        "hyperparameter_changes": changes, "training_overrides": overrides,
+    })
+    result = parse_decision_response(raw)
+    assert result["error"] is None
+    assert result["hyperparameter_changes"] == changes
+    assert result["training_overrides"] == overrides
+
+
+def test_four_changes_rejected_without_silent_truncation():
+    """4 个参数（含一个未变/默认值）必须整体拒绝，绝不静默裁到 3 个。"""
+    raw = json.dumps({
+        "diagnosis": "d", "action": "a",
+        "hyperparameter_changes": {"lr0": 0.01, "box": 8.0, "cls": 0.7},
+        "training_overrides": {"epochs": 200},
+    })
+    result = parse_decision_response(raw)
+    assert result.get("hyperparameter_changes") is None
+    assert result.get("training_overrides") is None
+    assert result["error"] == "正常模式每轮最多修改 3 个参数"
+
+
+def test_zero_changes_requires_keep_params():
+    keep = json.dumps({
+        "diagnosis": "d", "action": "keep_params",
+        "hyperparameter_changes": {}, "training_overrides": {},
+    })
+    assert parse_decision_response(keep)["error"] is None
+    adjust = json.dumps({
+        "diagnosis": "d", "action": "a",
+        "hyperparameter_changes": {}, "training_overrides": {},
+    })
+    assert "keep_params" in parse_decision_response(adjust)["error"]
+
+
+def test_illegal_value_is_not_made_executable():
+    """非法值由护栏层拒绝：解析层不静默改写，护栏层不产出可执行参数。"""
+    from auto_tune.modules.agent_engine.guardrails import sanitize_tuning_parameters
+
+    parsed = parse_decision_response(json.dumps({
+        "diagnosis": "d", "action": "a",
+        "hyperparameter_changes": {"lr0": "not-a-number"}, "training_overrides": {},
+    }))
+    # 解析层只做结构校验，不静默把非法值改成某个默认数字
+    assert parsed["hyperparameter_changes"] == {"lr0": "not-a-number"}
+    guard = sanitize_tuning_parameters({"lr0": "not-a-number"})
+    assert guard.valid is False
+    assert guard.params == {}
+
+
+def test_empty_and_transport_failure_do_not_retry(monkeypatch):
+    calls = []
+
+    def boom(prompt, config, **kwargs):
+        calls.append(prompt)
+        raise RuntimeError("network_failed")
+
+    monkeypatch.setattr(decision_agent, "call_decision_llm", boom)
+    result = decision_agent.generate_suggestion("summary", None, _config())
+    assert result["error"]
+    assert result["retried"] is False
+    assert len(calls) == 1  # 传输错误绝不重试
+
+
+def test_repeated_schema_failure_retries_exactly_once(monkeypatch):
+    calls = []
+
+    def fake(prompt, config, **kwargs):
+        calls.append(prompt)
+        return json.dumps({
+            "diagnosis": "d", "action": "a",
+            "hyperparameter_changes": {"lr0": 0.1, "box": 1.0, "cls": 1.0, "mosaic": 1.0},
+            "training_overrides": {},
+        })
+
+    monkeypatch.setattr(decision_agent, "call_decision_llm", fake)
+    result = decision_agent.generate_suggestion("summary", None, _config())
+    assert result["error"] == "正常模式每轮最多修改 3 个参数"
+    assert result["retried"] is True
+    assert len(calls) == 2  # 有界：首次 + 一次纠错，不无限付费
+    assert result["hyperparameter_changes"] == {}
+
+
+def test_analysis_projection_is_bound_to_the_analysed_run():
+    """分析投影按本次 run 身份取值：诊断只来自该 run，别的 run 不串入。"""
+    from auto_tune.ui.app import _build_training_analysis_projection
+
+    report = {
+        "runs": {
+            "trainB": {"name": "trainB", "results": {}, "args": {}},
+            "trainA": {"name": "trainA", "results": {}, "args": {}},
+        },
+        "llm_analysis": {
+            "trainA": {"llm_diagnosis": "A 的诊断", "error": None},
+            "trainB": {"llm_diagnosis": "B 的真实诊断", "error": None},
+        },
+        "suggestion": {
+            "diagnosis": "B 的建议", "action": "调整 B",
+            "hyperparameter_changes": {"lr0": 0.002}, "training_overrides": {},
+            "error": None,
+        },
+    }
+    proj = _build_training_analysis_projection(report, "trainB", "log/report.json")
+    assert proj["run_name"] == "trainB"
+    assert proj["llm"]["diagnosis"] == "B 的真实诊断"
+    assert proj["llm"]["diagnosis"] != "A 的诊断"

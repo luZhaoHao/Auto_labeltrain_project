@@ -122,7 +122,7 @@ def build_decision_prompt(
 
 ### 规则4：严重过拟合
 - 现象：issues 包含 overfitting, 或 val_loss 上升 train_loss 下降
-- 动作：weight_decay 升至 0.001-0.005, mosaic=1.0, mixup=0.1-0.15, 减小 epochs 或增大 patience
+- 动作：从 weight_decay、mosaic、mixup、patience/epochs 中选择最有效的修改；hyperparameter_changes 与 training_overrides 合并后仍不得超过 3 个参数
 
 ### 规则5：梯度爆炸 / Loss 震荡
 - 现象：issues 包含 unstable_training, 或曲线 trend 含 unstable
@@ -155,20 +155,18 @@ def build_decision_prompt(
   "action": "调参策略说明",
   "hyperparameter_changes": {{
     "lr0": 0.005,
-    "box": 10.0,
-    ...
+    "box": 10.0
   }},
   "training_overrides": {{
-    "epochs": 200,
-    "patience": 30,
-    "imgsz": 640
+    "epochs": 200
   }}
 }}
 ```
 
 - `hyperparameter_changes`: 只包含需要**修改**的参数（从当前值改为新值）
 - `training_overrides`: 训练配置层面的修改（epochs, patience, imgsz, optimizer等）
-- 只修改必要的参数，不要一次性改太多（正常模式每轮最多修改 3 个参数）
+- 上面的示例合计 3 个参数（2 个超参数 + 1 个训练覆盖），这就是上限
+- 只修改必要的参数：`hyperparameter_changes` 与 `training_overrides` **合并**最多 3 个参数；多条规则同时触发时，只选择影响最大的不超过 3 个，超过会被结构校验拒绝
 - 如果判断当前无需调整超参数，`action` 必须为 `keep_params`，此时两个参数对象都为空
 
 ## 感知数据

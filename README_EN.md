@@ -2,9 +2,9 @@
 
 [中文](README.md) | [English](README_EN.md)
 
-> **Final stable release: Auto-Tune Studio `v0.2.1` (29 September 2026)**
+> **Stable source update: Auto-Tune Studio `v0.2.2` (2 December 2026)**
 >
-> Public installation is supported through the accepted Docker GPU image on GHCR or by running this repository from source. The Windows ZIP is available only for private evaluation from Aika and is not published as a public download. The first installation and first training run require network access; use a working VPN where direct access is restricted.
+> This release updates source code, not the public GHCR image. Build this source checkout or use the separately delivered accepted image; the older GHCR 0.2.1 image does not contain these changes. See [release notes](CHANGELOG.md). The Windows ZIP is available only for private evaluation from Aika and is not published as a public download. The first installation and first training run require network access; use a working VPN where direct access is restricted.
 
 - [Installation Manual (English DOCX)](docs/Auto-Tune-Installation-Manual.docx)
 - [User Manual (English DOCX)](docs/Auto-Tune-User-Manual.docx)
@@ -18,7 +18,7 @@ The current version helps teams answer practical questions:
 - Are LLM-suggested hyperparameters safe, and what command was actually executed?
 - Can manual training and auto-tuning results be compared and traced in one place?
 
-> Verified environment: Windows 10/11 offline evaluation and Docker Desktop Linux Engine with an NVIDIA GPU. The runtime uses Python 3.10, CUDA 12.1, and Ultralytics YOLOv8 detection. CPU training, YOLO11/26, additional vision tasks, and model-structure adjustment are outside this release.
+> Current field acceptance: Ubuntu 22.04, RTX 5090, Python 3.10, CUDA 12.8 / PyTorch cu128 and Ultralytics 8.3.253 detection. Windows packages retain their previous acceptance scope and were not repackaged in this release. CPU training, YOLO11/26, additional vision tasks, and model-structure adjustment are outside this release.
 
 ## Workflow
 
@@ -105,31 +105,30 @@ Runtime requirements:
 - Optional DeepSeek and Qwen-VL API keys
 - Keep the network available during the first Windows or Docker installation and the first training run. Use a working VPN where direct access is restricted so Ultralytics can download first-use weights. LLM analysis and tuning require continued access to the external API.
 
-The dataset should include a `data.yaml` file accepted by Ultralytics. A model may be specified by an Ultralytics name such as `yolov8n.pt`. Ultralytics may download weights on first use, or you can configure a local model path.
+Select a dataset directory with `data.yaml` or a `classes.txt` mapping matching its label IDs; if both exist they must agree. A model may be specified by an Ultralytics name such as `yolov8n.pt`. Ultralytics may download weights on first use, or you can configure a local model path.
 
 ## Installation
 
 ### Option 1: Docker GPU (recommended)
 
-For an online host, pull the accepted public image from GitHub Container Registry:
+Build the current source checkout for this release:
 
 ```powershell
-docker pull ghcr.io/luzhaohao/auto-tune-studio:0.2.1
-docker tag ghcr.io/luzhaohao/auto-tune-studio:0.2.1 auto-tune:local
+docker build -t auto-tune:local .
 docker compose up -d --no-build
 ```
 
-If the host cannot access GHCR directly, import the separately delivered image archive instead:
+The older GHCR 0.2.1 image is not this release. A new public container image is not published as part of this source update. For an offline delivery, use the supplied checksums, image and deployment instructions. Preserve the existing Compose project, mounts and credential volume during upgrades.
 
-```powershell
-docker load -i AutoTuneStudio-Docker-0.2.1-image.tar
-docker tag auto-tune:0.2.1 auto-tune:local
-docker compose up -d --no-build
-```
+`compose.delivery.yaml` requires the separately delivered `auto-tune:site-repairs-20261201` image and starts manually by default. An accepted field deployment retains its own restart override; source builds use `compose.yaml` above.
 
-The image archive contains the runnable image. Startup also needs `compose.yaml` and the directory mappings from `AutoTuneStudio-Docker-0.2.1-source.zip`. Extract that package and run Compose from the directory that directly contains `compose.yaml`; running `docker compose up` in the image-archive directory alone produces a missing-configuration error.
+### Tuning conditions
 
-The production Compose configuration requires an NVIDIA GPU and persists configuration, the SQLite index, datasets, results, and controlled weights under the host-mounted `docker-data/` directories.
+HPO defaults to 5 trials, 25 epochs each and a 50% training subset; LLM tuning defaults to 100%. Only training data is sampled; validation stays complete. Subsets reduce exploration cost, and comparisons against a full-data baseline do not isolate hyperparameter effects. Confirm final results under matching or full-data conditions.
+
+LLM tuning can change at most three parameters per iteration. Automatic looping stops after one iteration without improvement over the best score; the iteration budget is an upper limit. Auto-detection selects the first run from the most recent valid training analysis report. Check the selected run after analysis completes.
+
+Declared classes without training examples can block subset HPO; compatibility is a follow-up item. Existing DOCX manuals and screenshots remain historical references; this README and the release notes describe current differences.
 
 ### Option 2: Run from Source
 

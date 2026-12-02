@@ -214,7 +214,8 @@ def multimodal_consult(run_dir: str, config: dict,
 
     result["confusion_matrix_analysis"] = analyze_confusion_matrix(run_dir, config, project_info)
 
-    if config.get("vision", {}).get("error_crops_enabled", True):
+    # 原始图与错误裁剪图默认不外发；只有配置显式开启才发送。
+    if config.get("vision", {}).get("error_crops_enabled", False):
         result["error_crop_analysis"] = analyze_error_crops(run_dir, config, project_info)
 
     return result

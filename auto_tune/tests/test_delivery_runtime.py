@@ -374,7 +374,8 @@ def test_input_roots_come_from_the_controlled_environment(monkeypatch):
 def test_input_roots_are_deduplicated_and_absolute(monkeypatch):
     """The declared pair, written repeatedly and messily, is still that pair."""
     _set_roots(monkeypatch, "/data/datasets;/data/datasets/; /data/datasets/./ ;"
-                          "/opt/auto-tune/detect;/opt/auto-tune/detect/")
+                          "/opt/auto-tune/detect;/opt/auto-tune/detect/;"
+                          "/data/home;/data/home/;/data/./home")
 
     roots = resolve_input_allowed_roots()
 
@@ -418,7 +419,7 @@ def test_a_repeated_single_root_is_refused(monkeypatch, value):
 
 def test_both_roots_in_the_other_order_come_back_in_the_declared_order(monkeypatch):
     """The input order is free; the returned order is the declared one."""
-    _set_roots(monkeypatch, "/opt/auto-tune/detect;/data/datasets")
+    _set_roots(monkeypatch, "/data/home;/opt/auto-tune/detect;/data/datasets")
 
     roots = resolve_input_allowed_roots()
 
@@ -434,19 +435,21 @@ def test_an_empty_effective_root_set_is_refused(monkeypatch, value):
         resolve_input_allowed_roots()
 
 
-def test_the_declared_roots_are_exactly_the_two_delivery_directories(monkeypatch):
+def test_the_declared_roots_are_the_three_delivery_directories(monkeypatch):
     """The accepted set is a whitelist, not a few wide directories refused.
 
-    The dataset share is the input the product only reads; ``detect`` is where
-    ``find_detect_dir`` really writes every training run, so it is the directory
-    the training analysis picker has to be able to reach.
+    The dataset share and the mounted server-home range are inputs the product
+    only reads; ``detect`` is where ``find_detect_dir`` really writes every
+    training run, so it is the directory the training analysis picker has to be
+    able to reach.
     """
     from auto_tune.delivery.preflight import CONTAINER_APP_ROOT, CONTAINER_DATASETS_DIR
-    from auto_tune.delivery.runtime import CONTAINER_INPUT_ROOTS
+    from auto_tune.delivery.runtime import CONTAINER_HOME_ROOT, CONTAINER_INPUT_ROOTS
 
     assert CONTAINER_INPUT_ROOTS == (
         CONTAINER_DATASETS_DIR.as_posix(),
         (CONTAINER_APP_ROOT / "detect").as_posix(),
+        CONTAINER_HOME_ROOT,
     )
 
 
@@ -457,6 +460,8 @@ def test_the_declared_roots_are_exactly_the_two_delivery_directories(monkeypatch
     "/data",
     "/data/other",
     "/data/secrets",
+    "/home",
+    "/home/user",
     "/opt/auto-tune/log",
     "/opt/auto-tune/models",
     "/opt/auto-tune/models/weights",
@@ -474,14 +479,16 @@ def test_a_directory_that_is_not_declared_is_refused(monkeypatch, value):
 
 
 @pytest.mark.parametrize("value, other", [
-    (" /data/datasets ", "/opt/auto-tune/detect"),
-    ("/data/datasets/", "/opt/auto-tune/detect"),
-    ("/data/datasets/.", "/opt/auto-tune/detect"),
-    ("//data/datasets", "/opt/auto-tune/detect"),
-    ("/data/./datasets", "/opt/auto-tune/detect"),
-    ("/data/../data/datasets", "/opt/auto-tune/detect"),
-    ("/opt/auto-tune/detect/", "/data/datasets"),
-    ("//opt/auto-tune/detect", "/data/datasets"),
+    (" /data/datasets ", "/opt/auto-tune/detect;/data/home"),
+    ("/data/datasets/", "/opt/auto-tune/detect;/data/home"),
+    ("/data/datasets/.", "/opt/auto-tune/detect;/data/home"),
+    ("//data/datasets", "/opt/auto-tune/detect;/data/home"),
+    ("/data/./datasets", "/opt/auto-tune/detect;/data/home"),
+    ("/data/../data/datasets", "/opt/auto-tune/detect;/data/home"),
+    ("/opt/auto-tune/detect/", "/data/datasets;/data/home"),
+    ("//opt/auto-tune/detect", "/data/datasets;/data/home"),
+    ("/data/home/", "/data/datasets;/opt/auto-tune/detect"),
+    ("//data/home", "/data/datasets;/opt/auto-tune/detect"),
 ])
 def test_a_declared_root_written_differently_is_still_the_declared_root(
     monkeypatch, value, other
@@ -552,11 +559,12 @@ def test_a_wide_root_written_differently_is_still_refused(monkeypatch, value):
 
 
 def test_a_narrow_root_under_a_container_parent_is_accepted(monkeypatch):
-    _set_roots(monkeypatch, "/data/datasets;/opt/auto-tune/detect")
+    _set_roots(monkeypatch, "/data/datasets;/opt/auto-tune/detect;/data/home")
 
     roots = resolve_input_allowed_roots()
 
-    assert [_posix(root) for root in roots] == ["/data/datasets", "/opt/auto-tune/detect"]
+    assert [_posix(root) for root in roots] == [
+        "/data/datasets", "/opt/auto-tune/detect", "/data/home"]
 
 
 def test_the_refusal_never_echoes_the_environment_value(monkeypatch):
@@ -566,6 +574,65 @@ def test_the_refusal_never_echoes_the_environment_value(monkeypatch):
         resolve_input_allowed_roots()
 
     assert "super-secret-root" not in str(excinfo.value)
+
+
+# ── display-only container -> server location mappings ──────────────────────
+
+
+def _set_mappings(monkeypatch, value: str) -> None:
+    from auto_tune.delivery.runtime import PATH_MAPPINGS_ENV
+
+    monkeypatch.setenv(PATH_MAPPINGS_ENV, value)
+
+
+def _full_mappings() -> str:
+    return ("/data/datasets=/srv/datasets;"
+            "/opt/auto-tune/detect=/srv/auto-tune/detect;"
+            "/data/home=/home;"
+            "/opt/auto-tune/log=/srv/auto-tune/log")
+
+
+def test_path_mappings_are_unset_by_default(monkeypatch):
+    from auto_tune.delivery.runtime import PATH_MAPPINGS_ENV, resolve_path_mappings
+
+    monkeypatch.delenv(PATH_MAPPINGS_ENV, raising=False)
+
+    assert resolve_path_mappings() is None
+
+
+def test_path_mappings_cover_every_browse_root_and_the_display_log_root(monkeypatch):
+    from auto_tune.delivery.runtime import resolve_path_mappings
+
+    _set_mappings(monkeypatch, _full_mappings())
+
+    mappings = resolve_path_mappings()
+
+    assert mappings == {
+        "/data/datasets": "/srv/datasets",
+        "/opt/auto-tune/detect": "/srv/auto-tune/detect",
+        "/data/home": "/home",
+        "/opt/auto-tune/log": "/srv/auto-tune/log",
+    }
+
+
+@pytest.mark.parametrize("value", [
+    "/data/datasets=/srv/datasets;/opt/auto-tune/detect=/srv/detect",
+    "/data/datasets=/srv/datasets;/opt/auto-tune/detect=/srv/detect;"
+    "/data/home=/home;/etc=/etc",
+    "/data/datasets=relative;/opt/auto-tune/detect=/srv/detect;/data/home=/home",
+    "/data/datasets=/srv/datasets;/opt/auto-tune/detect=/srv/detect;"
+    "/data/home=/home;/opt/auto-tune/log=relative",
+    "/data/datasets;srv",
+])
+def test_incomplete_or_uncontrolled_path_mappings_are_refused(monkeypatch, value):
+    from auto_tune.delivery.runtime import resolve_path_mappings
+
+    _set_mappings(monkeypatch, value)
+
+    with pytest.raises(ValueError) as excinfo:
+        resolve_path_mappings()
+
+    assert "relative" not in str(excinfo.value)
 
 
 # ── Task 2: minimal operational probe ───────────────────────────────────────

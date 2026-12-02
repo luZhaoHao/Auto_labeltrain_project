@@ -14,6 +14,8 @@ from auto_tune.modules.run_state.service import (
     new_run_state,
     read_run_state,
     update_run_state,
+    with_terminal,
+    write_run_state,
 )
 from auto_tune.modules.run_state.tuning_controller import TuningRunController
 
@@ -212,6 +214,108 @@ def test_tuning_stop_writes_cancelled_terminal(tmp_path, monkeypatch):
     finally:
         controller.cancel_event.set()
         app_mod._RUN_MANAGER.unregister(controller.run_id)
+
+
+def test_tuning_status_returns_persisted_result_without_a_controller(tmp_path, monkeypatch):
+    """A new browser with no local storage still learns the completed best
+    result from the server's persisted state projection."""
+    from fastapi.testclient import TestClient
+    from auto_tune.ui import app as app_mod
+
+    log_dir = _redirect_log(monkeypatch, tmp_path)
+    state_file = log_dir / "tuning_running.json"
+    result = {
+        "best_iteration": 2, "best_train_name": "autotune_abc_iter02",
+        "best_metrics": {"mAP50": 0.62}, "eval_mode": "quick",
+    }
+    state = new_run_state("tuning")
+    state = with_terminal(
+        state, status="completed", event_type="tuning_terminal",
+        message="调优完成", seq=5, result=result,
+    )
+    write_run_state(state_file, state)
+
+    assert app_mod._RUN_MANAGER.active_tuning() is None
+    try:
+        api = TestClient(app_mod.app).get("/api/tuning/status").json()
+        assert api["status"] == "completed"
+        assert api["running"] is False
+        assert api["run_id"] == state.run_id
+        assert api["result"] == result
+    finally:
+        app_mod._running_training.clear()
+
+
+def test_tuning_terminal_projection_keeps_ratio_and_subset_identity(
+        tmp_path, monkeypatch):
+    """A completed run persists the actual ratio/selected subset and conditions."""
+    from fastapi.testclient import TestClient
+    from auto_tune.ui import app as app_mod
+
+    log_dir = _redirect_log(monkeypatch, tmp_path)
+    state_file = log_dir / "tuning_running.json"
+    run_state = new_run_state("tuning")
+    broker = EventBroker(run_state.run_id)
+    full_result = {
+        "best_iteration": 1, "best_train_name": "autotune_x_iter01",
+        "best_metrics": {"mAP50": 0.5}, "eval_mode": "quick",
+        "train_ratio_percent": 50,
+        "train_subset": {"ratio_percent": 50, "selected_count": 6,
+                         "train_total": 12, "subset_id": "a" * 64},
+        "training_conditions": {
+            "model_id": "sha256:" + "d" * 64, "model_name": "yolov8m.pt",
+            "imgsz": 640, "batch": 16, "reference": {}, "differences": {}},
+    }
+    controller = TuningRunController(
+        run_state=run_state, state_file=str(state_file), broker=broker,
+        manager=app_mod._RUN_MANAGER,
+        loop_runner=lambda **kwargs: full_result,
+    )
+    app_mod._RUN_MANAGER.register(controller)
+    try:
+        controller.start()
+        assert controller.wait_done(5)
+        loaded = read_run_state(state_file, run_kind="tuning")
+        assert loaded.status == "completed"
+        assert loaded.result["train_ratio_percent"] == 50
+        assert loaded.result["train_subset"]["selected_count"] == 6
+        assert loaded.result["training_conditions"]["model_name"] == "yolov8m.pt"
+        # Read-only replay (no controller) exposes the same facts.
+        api = TestClient(app_mod.app).get("/api/tuning/status").json()
+        assert api["result"]["train_ratio_percent"] == 50
+        assert api["result"]["train_subset"]["train_total"] == 12
+    finally:
+        app_mod._RUN_MANAGER.unregister(controller.run_id)
+        app_mod._running_training.clear()
+
+
+def test_tuning_terminal_projection_never_guesses_an_old_ratio(
+        tmp_path, monkeypatch):
+    """Old results without the ratio fields stay null (UI shows unknown)."""
+    from auto_tune.ui import app as app_mod
+
+    log_dir = _redirect_log(monkeypatch, tmp_path)
+    state_file = log_dir / "tuning_running.json"
+    run_state = new_run_state("tuning")
+    broker = EventBroker(run_state.run_id)
+    controller = TuningRunController(
+        run_state=run_state, state_file=str(state_file), broker=broker,
+        manager=app_mod._RUN_MANAGER,
+        loop_runner=lambda **kwargs: {
+            "best_iteration": 1, "best_train_name": "train_old",
+            "best_metrics": {"mAP50": 0.4}, "eval_mode": "quick"},
+    )
+    app_mod._RUN_MANAGER.register(controller)
+    try:
+        controller.start()
+        assert controller.wait_done(5)
+        loaded = read_run_state(state_file, run_kind="tuning")
+        assert loaded.result["train_ratio_percent"] is None
+        assert loaded.result["train_subset"] is None
+        assert loaded.result["training_conditions"] is None
+    finally:
+        app_mod._RUN_MANAGER.unregister(controller.run_id)
+        app_mod._running_training.clear()
 
 
 def test_tuning_persist_failure_rejects_before_launch(tmp_path, monkeypatch):

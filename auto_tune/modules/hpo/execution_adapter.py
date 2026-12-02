@@ -193,7 +193,11 @@ class ExecutionAdapter:
     def _effective_params(self, study, trial, config) -> dict:
         params = dict(FIXED_PARAMS)
         params["model"] = study.model_binding.model_path
-        params["data"] = study.snapshot_binding.data_yaml_path
+        params["data"] = (
+            study.train_subset.data_yaml_path
+            if getattr(study, "train_subset", None) is not None
+            else study.snapshot_binding.data_yaml_path
+        )
         params["epochs"] = study.config.epochs
         params["seed"] = study.config.seed
         params["batch"] = config.batch

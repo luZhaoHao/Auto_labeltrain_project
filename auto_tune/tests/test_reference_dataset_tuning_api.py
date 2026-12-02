@@ -11,6 +11,7 @@ from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from auto_tune.ui import app as app_mod
 
@@ -38,7 +39,8 @@ def _make_source(tmp_path, name="source", marker=None):
     source.mkdir(exist_ok=True)
     tag = marker if marker is not None else name
     for i in range(4):
-        (source / f"img{i}.jpg").write_bytes(f"image-{tag}-{i}".encode())
+        Image.new("RGB", (32, 32), color=(i * 37 % 255, ord(tag[0]) if tag else 0, 30)).save(
+            source / f"img{i}.jpg", format="PNG")
         (source / f"img{i}.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
     (source / "data.yaml").write_text("names:\n  0: defect\nnc: 1\n", encoding="utf-8")
     return source

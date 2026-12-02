@@ -73,6 +73,7 @@ def _state_to_dict(state: RunState) -> dict:
         "run_name": state.run_name,
         "terminal_reason": state.terminal_reason,
         "finished_at": state.finished_at,
+        "result": state.result,
     }
 
 
@@ -217,6 +218,7 @@ def _parse_new(data: dict) -> RunState:
             message=le.get("message"),
         )
     pid_raw = data.get("pid")
+    raw_result = data.get("result")
     return RunState(
         schema_version=str(data.get("schema_version", SCHEMA_VERSION)),
         run_id=str(run_id),
@@ -231,6 +233,8 @@ def _parse_new(data: dict) -> RunState:
         run_name=data.get("run_name"),
         terminal_reason=data.get("terminal_reason"),
         finished_at=data.get("finished_at"),
+        # A non-mapping result is corrupt input: never leak it to clients.
+        result=raw_result if isinstance(raw_result, dict) else None,
     )
 
 
@@ -326,6 +330,7 @@ def project_public_state(state: RunState | None) -> dict:
             "terminal_reason": None,
             "run_name": None,
             "updated_at": None,
+            "result": None,
         }
     last_event = None
     if state.last_event is not None:
@@ -345,6 +350,7 @@ def project_public_state(state: RunState | None) -> dict:
         "terminal_reason": state.terminal_reason,
         "run_name": state.run_name,
         "updated_at": state.updated_at,
+        "result": state.result,
     }
 
 
@@ -400,8 +406,13 @@ def with_terminal(
     message: str | None,
     seq: int,
     terminal_reason: str | None = None,
+    result: dict | None = None,
 ) -> RunState:
-    """Return a terminal state whose last_event uses the given broker seq."""
+    """Return a terminal state whose last_event uses the given broker seq.
+
+    ``result`` is the public-safe terminal projection persisted alongside the
+    terminal state (only meaningful for a completed run).
+    """
     return replace(
         state,
         status=status,
@@ -409,4 +420,5 @@ def with_terminal(
         terminal_reason=terminal_reason,
         last_event=LastEvent(seq=seq, type=event_type, at=utc_now_iso(), message=message),
         updated_at=utc_now_iso(),
+        result=result,
     )

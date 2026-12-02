@@ -6,6 +6,7 @@ import os
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from auto_tune.modules.agent_engine.loop import run_tuning_loop
 from auto_tune.modules.local_index import LocalIndexService
@@ -28,7 +29,8 @@ def _make_snapshot(tmp_path, marker):
     source = tmp_path / f"source_{marker}"
     source.mkdir(exist_ok=True)
     for i in range(4):
-        (source / f"img{i}.jpg").write_bytes(f"image-{marker}-{i}".encode())
+        Image.new("RGB", (32, 32), color=(i * 37 % 255, ord(marker[0]) if marker else 0, 30)).save(
+            source / f"img{i}.jpg", format="PNG")
         (source / f"img{i}.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
     snap = create_dataset_snapshot(source, tmp_path / "log" / "dataset_snapshots", 0.2, 42, {0: "defect"})
     return snap

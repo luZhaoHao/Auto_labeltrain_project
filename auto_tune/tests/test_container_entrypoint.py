@@ -199,9 +199,20 @@ def test_the_container_targets_are_exactly_the_declared_directories():
 def test_the_declared_directories_are_the_compose_mount_targets():
     """One layout, defined once: the whitelist cannot drift from compose."""
     service = yaml.safe_load(COMPOSE.read_text(encoding="utf-8"))["services"]["studio"]
-    mounted = {str(volume).split(":")[-1] for volume in service["volumes"]}
+    mounted = set()
+    for volume in service["volumes"]:
+        spec = str(volume)
+        if spec.endswith((":ro", ":rw")):
+            spec = spec.rsplit(":", 1)[0]
+        target = spec.rsplit(":", 1)[-1]
+        if target == "secrets":
+            continue
+        mounted.add(target)
 
-    assert mounted == {directory.as_posix() for directory in ALLOWED_DIRECTORIES}
+    assert mounted == (
+        {directory.as_posix() for directory in ALLOWED_DIRECTORIES} | {"/data/home"}), (
+        "the server-home browse root is mounted too; it is an input and is never "
+        "part of the privileged directory initialisation whitelist")
 
 
 @pytest.mark.parametrize("field, value", [

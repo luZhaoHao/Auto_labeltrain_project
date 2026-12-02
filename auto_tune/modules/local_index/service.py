@@ -12,7 +12,8 @@ import datetime
 import hashlib
 import json
 import os
-from dataclasses import asdict
+import stat
+from dataclasses import asdict, replace
 from pathlib import Path
 
 from auto_tune.modules.input_safety import (
@@ -263,6 +264,23 @@ class LocalIndexService:
         conn = self._open()
         try:
             repo = LocalIndexRepository(conn)
+            existing = repo.get_dataset(dataset_id)
+            if existing is not None and existing.canonical_path != canonical_path:
+                # The same content (same snapshot identity) reached through a
+                # different original directory must reuse the snapshot without
+                # silently rewriting the recorded source of earlier experiments.
+                # Only usage facts move; the first registered source identity is
+                # the historical fact. A genuinely new registration is never
+                # dropped from the snapshot facts, it just has no second row.
+                record = replace(
+                    record,
+                    display_name=existing.display_name,
+                    canonical_path=existing.canonical_path,
+                    data_yaml_path=existing.data_yaml_path,
+                    snapshot_id=existing.snapshot_id,
+                    snapshot_digest=existing.snapshot_digest,
+                    created_at=existing.created_at,
+                )
             repo.upsert_dataset(record)
             return record
         finally:
@@ -465,7 +483,13 @@ class LocalIndexService:
         return items
 
     @staticmethod
-    def _verified_run_dir(exp: dict, policy: InputSafetyPolicy) -> str | None:
+    def _verified_run_dir(
+        exp: dict,
+        policy: InputSafetyPolicy,
+        *,
+        run_name: str | None = None,
+        strict_run_name: bool = False,
+    ) -> str | None:
         """Return the live-validated run_dir of one experiment, or None to skip.
 
         A tuning runtime run_id accumulates one ``run_dir`` artifact per
@@ -473,9 +497,13 @@ class LocalIndexService:
         Only ``kind == 'run_dir'`` artifact paths are considered (never a client
         value); each must pass input_safety validation and contain ``args.yaml``
         + ``results.csv``. Selection then prefers the single directory whose
-        basename equals ``run_name`` (normalized cross-platform). With no exact
-        match, a lone valid run_dir is kept for legacy records; several valid
-        run_dirs with no exact match are skipped rather than guessed.
+        basename equals ``run_name`` (normalized cross-platform).
+
+        ``strict_run_name`` is used when the caller named the exact run (the LLM
+        best iteration): no exact match means "not available" — never fall back
+        to a different artifact that would silently download the wrong weight.
+        Without it, a lone valid run_dir is kept for legacy records; several
+        valid run_dirs with no exact match are skipped rather than guessed.
         """
         valid: list[str] = []
         for artifact in exp.get("artifacts") or ():
@@ -498,10 +526,10 @@ class LocalIndexService:
             valid.append(run_dir)
         if not valid:
             return None
-        run_name = exp.get("run_name")
+        wanted = run_name if run_name is not None else exp.get("run_name")
         target = (
-            os.path.normcase(os.path.normpath(run_name))
-            if isinstance(run_name, str) and run_name else None
+            os.path.normcase(os.path.normpath(wanted))
+            if isinstance(wanted, str) and wanted else None
         )
         if target is not None:
             matches = [
@@ -510,12 +538,156 @@ class LocalIndexService:
             ]
             if len(matches) == 1:
                 return matches[0]
-            if len(matches) > 1:
-                # Two artifacts share the matching basename: ambiguous, do not guess.
+            if len(matches) > 1 or strict_run_name:
+                # Two artifacts share the matching basename, or the caller named
+                # one exact run and it is not there: do not guess.
                 return None
+        if strict_run_name:
+            return None
         if len(valid) == 1:
             return valid[0]
         return None
+
+    @staticmethod
+    def _is_link_like(st) -> bool:
+        if stat.S_ISLNK(st.st_mode):
+            return True
+        return bool(
+            os.name == "nt"
+            and getattr(st, "st_file_attributes", 0)
+            & getattr(stat, "FILE_ATTRIBUTE_REPARSE_POINT", 0))
+
+    @classmethod
+    def _verified_best_pt(cls, run_dir: str) -> tuple[str | None, str | None]:
+        """``(path, reason)`` for the one real ``weights/best.pt`` of a run.
+
+        Every intermediate node (the run directory, ``weights`` and the leaf) is
+        checked for a symlink/reparse attribute *before* it is resolved, and the
+        final resolved file must still be inside this exact run directory. A
+        broad allowed root — even one that also contains another run — is never
+        enough: a weight this run did not produce is not this run's ``best.pt``.
+        """
+        root = Path(run_dir)
+        try:
+            root_st = root.lstat()
+        except OSError:
+            return None, "RUN_DIR_UNAVAILABLE"
+        if cls._is_link_like(root_st) or not stat.S_ISDIR(root_st.st_mode):
+            return None, "BEST_PT_NOT_ALLOWED"
+
+        weights = root / "weights"
+        try:
+            weights_st = weights.lstat()
+        except OSError:
+            return None, "BEST_PT_MISSING"
+        if cls._is_link_like(weights_st):
+            return None, "BEST_PT_NOT_ALLOWED"
+        if not stat.S_ISDIR(weights_st.st_mode):
+            return None, "BEST_PT_MISSING"
+
+        best = weights / "best.pt"
+        try:
+            best_st = best.lstat()
+        except OSError:
+            return None, "BEST_PT_MISSING"
+        if cls._is_link_like(best_st):
+            return None, "BEST_PT_NOT_ALLOWED"
+        if not stat.S_ISREG(best_st.st_mode):
+            return None, "BEST_PT_MISSING"
+
+        try:
+            resolved = best.resolve(strict=True)
+            root_resolved = root.resolve(strict=True)
+        except OSError:
+            return None, "BEST_PT_NOT_ALLOWED"
+        weights_resolved = weights.resolve(strict=True)
+        if resolved.parent != weights_resolved:
+            return None, "BEST_PT_NOT_ALLOWED"
+        try:
+            resolved.relative_to(root_resolved)
+        except ValueError:
+            return None, "BEST_PT_NOT_ALLOWED"
+        return str(resolved), None
+
+    def artifact_availability(
+        self, experiment: dict, policy: InputSafetyPolicy | None = None
+    ) -> dict:
+        """Public-safe availability of one experiment's result directory/PT.
+
+        No path is returned; the history list uses this to disable an entry
+        that would otherwise fail, with a stable reason instead of a guess.
+        """
+        safe_policy = policy if policy is not None else InputSafetyPolicy()
+        if experiment.get("status") != "completed":
+            return {
+                "run_dir": {"available": False, "reason_code": "RUN_NOT_COMPLETED"},
+                "best_pt": {"available": False, "reason_code": "RUN_NOT_COMPLETED"},
+            }
+        run_dir = self._verified_run_dir(experiment, safe_policy)
+        if run_dir is None:
+            return {
+                "run_dir": {"available": False, "reason_code": "RUN_DIR_UNAVAILABLE"},
+                "best_pt": {"available": False, "reason_code": "RUN_DIR_UNAVAILABLE"},
+            }
+        _, reason = self._verified_best_pt(run_dir)
+        return {
+            "run_dir": {"available": True, "reason_code": None},
+            "best_pt": ({"available": True, "reason_code": None}
+                        if reason is None else
+                        {"available": False, "reason_code": reason}),
+        }
+
+    def resolve_run_directory(
+        self,
+        run_id: str,
+        policy: InputSafetyPolicy | None = None,
+        *,
+        run_name: str | None = None,
+    ) -> dict:
+        """Resolve one indexed run's directory for download/browse.
+
+        The identity is the experiment ``run_id`` (plus an optional exact
+        ``run_name`` for a tuning session that accumulated several run_dir
+        artifacts). The client never supplies a path. Stable reason codes are
+        returned instead of guessed paths.
+        """
+        safe_policy = policy if policy is not None else InputSafetyPolicy()
+        experiment = self.get_experiment(run_id)
+        if experiment is None:
+            return {"path": None, "run_name": run_name, "reason_code": "EXPERIMENT_NOT_FOUND"}
+        if experiment.get("status") != "completed":
+            return {"path": None, "run_name": run_name, "reason_code": "RUN_NOT_COMPLETED"}
+        path = self._verified_run_dir(
+            experiment, safe_policy, run_name=run_name,
+            strict_run_name=run_name is not None)
+        if path is None:
+            return {"path": None, "run_name": run_name,
+                    "reason_code": "RUN_DIR_UNAVAILABLE"}
+        return {"path": path,
+                "run_name": run_name or experiment.get("run_name"),
+                "reason_code": None}
+
+    def resolve_best_pt(
+        self,
+        run_id: str,
+        policy: InputSafetyPolicy | None = None,
+        *,
+        run_name: str | None = None,
+    ) -> dict:
+        """Resolve the real ``weights/best.pt`` of one indexed run.
+
+        Only the file inside the verified run directory is ever served; the
+        initial COCO weight supplied to training is never a candidate. A
+        reparse-point leaf is refused even when it exists.
+        """
+        resolved = self.resolve_run_directory(run_id, policy, run_name=run_name)
+        if resolved["path"] is None:
+            return {**resolved, "path": None}
+        path, reason = self._verified_best_pt(resolved["path"])
+        if reason is not None:
+            return {**resolved, "path": None, "reason_code": reason}
+        return {"path": path, "run_name": resolved["run_name"],
+                "reason_code": None}
 
     # ── comparison (S2.4) ──
 

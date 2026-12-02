@@ -12,9 +12,10 @@
 # for source users; auto_tune/requirements.txt is only a compatibility include.
 #
 # Deliberately absent:
-#   * torch / torchvision — installed from the pinned CUDA 12.1 PyTorch wheel
-#     index by the Dockerfile, before this file. Adding them here would let pip
-#     resolve a CPU wheel over the CUDA build.
+#   * torch / torchvision — installed from the CUDA 12.8 PyTorch wheel index by
+#     the Dockerfile, before this file. Adding them here would let pip resolve a
+#     CPU wheel over the CUDA build. The Windows offline package keeps its own
+#     pinned cu121 wheels in windows/package-manifest.json.
 #   * pytest, pluggy, iniconfig, exceptiongroup, tomli — test-only.
 #   * pyreadline3 — Windows-only.
 #   * onnxruntime-gpu — the CUDA execution provider. ONNX export is pinned to

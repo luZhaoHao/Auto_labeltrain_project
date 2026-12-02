@@ -170,6 +170,10 @@ class StudyConfig(StrictModel):
     budget: StrictInt = Field(default=10, ge=1, le=100)
     seed: StrictInt = Field(default=42, ge=0, le=2147483647)
     epochs: StrictInt = Field(default=30, ge=1, le=1000)
+    # 10-100, integer only. 100 (or an old record without this field) means the
+    # full bound snapshot train split; any lower value freezes one deterministic,
+    # class-covering train-only subset for the whole study.
+    train_ratio_percent: StrictInt = Field(default=100, ge=10, le=100)
 
     @model_validator(mode="before")
     @classmethod
@@ -202,6 +206,31 @@ class SnapshotBinding(StrictModel):
     manifest_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
     snapshot_path: str = Field(min_length=1, max_length=2048)
     data_yaml_path: str = Field(min_length=1, max_length=2048)
+
+
+class SubsetBinding(StrictModel):
+    """A frozen, deterministic train-only subset used by every trial."""
+
+    schema_version: Literal["hpo-subset-v1"] = "hpo-subset-v1"
+    algorithm: Literal["class-cover-then-seeded-fill-v1"] = (
+        "class-cover-then-seeded-fill-v1")
+    subset_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    manifest_digest: str = Field(pattern=r"^[0-9a-f]{64}$")
+    ratio_percent: StrictInt = Field(ge=10, le=100)
+    seed: StrictInt = Field(ge=0, le=2147483647)
+    source_snapshot_id: str = Field(pattern=r"^[0-9a-f]{64}$")
+    train_total: StrictInt = Field(ge=1)
+    selected_count: StrictInt = Field(ge=1)
+    class_count: StrictInt = Field(ge=0)
+    class_coverage: dict[str, StrictInt] = Field(default_factory=dict)
+    data_yaml_path: str = Field(min_length=1, max_length=2048)
+    subset_path: str = Field(min_length=1, max_length=2048)
+    # New studies freeze the source snapshot facts so a binding can be
+    # re-verified from itself. Old hpo-subset-v1 bindings have neither field;
+    # callers that hold the study's SnapshotBinding must supply them explicitly
+    # (an unverifiable binding is refused, never accepted by default).
+    source_snapshot_path: str | None = Field(default=None, max_length=2048)
+    source_data_yaml_path: str | None = Field(default=None, max_length=2048)
 
 
 class ModelBinding(StrictModel):
@@ -380,6 +409,9 @@ class StudyRecord(StrictModel):
     model_binding: ModelBinding
     environment: EnvironmentSnapshot
     trials: list[TrialRecord] = Field(default_factory=list)
+    # Old hpo-study-v1 records have no subset (full train split). New studies
+    # with ratio < 100 freeze this binding before the first candidate.
+    train_subset: SubsetBinding | None = None
 
     @model_validator(mode="after")
     def _continuous_trials(self) -> "StudyRecord":

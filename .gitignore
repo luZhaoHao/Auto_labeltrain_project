@@ -58,11 +58,23 @@ build_output/
 models/weights/
 
 # Config with secrets
+.env
+.env.*
+!.env.example
 auto_tune/config.yaml
 !auto_tune/config.template.yaml
 
 # Local secrets and ad-hoc verification scripts
 /qwen.txt
+/d.txt
+/t.txt
+/.codex-docx-qa/
+/.tmp_rect_probe_*/
+/outputs/
+/交付/
+/历史日志/
+*.tar
+*.onnx
 /_test_*.py
 /test_module_a.py
 

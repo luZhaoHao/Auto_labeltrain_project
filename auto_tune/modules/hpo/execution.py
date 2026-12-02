@@ -31,6 +31,10 @@ from .search_space import validate_candidate
 from .service import HpoService, _current_environment
 from .storage import reject_link_chain, writer_waits_for_lock
 from auto_tune.modules.agent_engine.executor import build_yolo_command
+from auto_tune.modules.dataset_snapshot.cache_guard import (
+    DerivedCacheError,
+    purge_derived_dataset_caches,
+)
 from auto_tune.modules.run_state.process_identity import (
     IdentityMatch,
     ProcessIdentity,
@@ -76,7 +80,11 @@ def _authoritative_effective(study, config: ExecutionConfig, trial) -> dict:
     """从权威 study/config/绑定输入与已验证 candidate 重建完整 effective。"""
     params = dict(FIXED_PARAMS)
     params["model"] = study.model_binding.model_path
-    params["data"] = study.snapshot_binding.data_yaml_path
+    params["data"] = (
+        study.train_subset.data_yaml_path
+        if getattr(study, "train_subset", None) is not None
+        else study.snapshot_binding.data_yaml_path
+    )
     params["epochs"] = study.config.epochs
     params["seed"] = study.config.seed
     params["batch"] = config.batch
@@ -251,7 +259,10 @@ class HpoRunner:
         # 环境漂移只在新训练（ask 新候选）前判定。
         self._check_execution_environment(record)
         request_id = execution_request_id(study.study_id, number)
-        self._service.validate_binding(study.study_id)
+        # Sampling only needs metadata checks; the per-sample content digest is
+        # verified once, immediately before the training process is launched.
+        self._service.validate_binding(study.study_id,
+                                       verify_subset_content=False)
         trial = self._service.ask(study.study_id, request_id=request_id)
         if trial.state != "PENDING":
             return _CONTINUE
@@ -299,7 +310,19 @@ class HpoRunner:
         phase = attempt.phase
         if phase == "PREPARED":
             self._check_execution_environment(record)
-            self._service.validate_binding(study.study_id)
+            # Real launch boundary: re-hash the frozen train subset so a
+            # replaced same-size sample can never be trained on.
+            self._service.validate_binding(study.study_id,
+                                           verify_subset_content=True)
+            # Ultralytics trusts labels/<split>.cache on a path/size hash, so a
+            # tampered pickle would bypass the frozen labels. Drop the derived
+            # caches now; the training process rebuilds them from those labels.
+            try:
+                purge_derived_dataset_caches(self._dataset_cache_roots(study))
+            except DerivedCacheError:
+                return self._blocked(
+                    record, attempt, "HPO_BINDING_MISMATCH",
+                    "derived dataset cache cannot be rebuilt from frozen labels")
             return self._launch_new(record, study, attempt, stop_event)
         if phase == "LAUNCH_INTENT":
             return self._blocked(record, attempt, "HPO_RECOVERY_REQUIRED",
@@ -791,6 +814,14 @@ class HpoRunner:
 
     def _make_adapter(self) -> ExecutionAdapter:
         return ExecutionAdapter(self._output_root, self._log_root)
+
+    @staticmethod
+    def _dataset_cache_roots(study) -> list[Path]:
+        roots = [Path(study.snapshot_binding.snapshot_path)]
+        subset = getattr(study, "train_subset", None)
+        if subset is not None:
+            roots.append(Path(subset.subset_path))
+        return roots
 
 
 def _make_roots(storage_root, output_root, log_root):

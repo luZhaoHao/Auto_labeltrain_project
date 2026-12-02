@@ -17,6 +17,13 @@ from pathlib import Path, PurePosixPath
 
 import yaml
 
+from auto_tune.modules.dataset_audit import (
+    DatasetAudit,
+    SampleAudit,
+    audit_image_label,
+    find_label_for_image,
+)
+
 from .models import (
     DatasetSnapshot,
     SnapshotConflictError,
@@ -105,58 +112,6 @@ def _reject_reparse_up_to(path: Path, root: Path) -> None:
             raise SnapshotValidationError(f"reparse point not allowed: {current}")
 
 
-def _find_label(image_path: Path, root: Path) -> tuple[Path | None, str | None]:
-    """Locate the label file for an image.
-
-    Candidates are the same-stem ``.txt`` next to the image and, when the
-    image lives under an ``images/`` directory, the mirrored ``labels/`` path.
-    Multiple candidates are rejected as ambiguous.
-    """
-    rel = image_path.relative_to(root)
-    parts = rel.parts
-    candidates: list[Path] = []
-    same_dir = image_path.with_suffix(".txt")
-    if same_dir.exists():
-        candidates.append(same_dir)
-    if len(parts) >= 2 and parts[0] == "images":
-        mirrored = root / "labels" / Path(*parts[1:]).with_suffix(".txt")
-        if mirrored.exists():
-            candidates.append(mirrored)
-    if len(candidates) > 1:
-        raise SnapshotValidationError(f"ambiguous label candidates for {image_path}")
-    if not candidates:
-        return None, None
-    label_path = candidates[0]
-    return label_path, label_path.relative_to(root).as_posix()
-
-
-def _validate_label_content(content: str, class_names: dict[int, str], label_path: str) -> None:
-    """Validate every non-empty line of a label file against the Detect contract."""
-    for lineno, raw_line in enumerate(content.splitlines(), 1):
-        line = raw_line.strip()
-        if not line:
-            continue
-        parts = line.split()
-        if len(parts) != 5:
-            raise SnapshotValidationError(f"label must have 5 columns ({label_path}:{lineno})")
-        try:
-            class_id = int(parts[0])
-        except ValueError as exc:
-            raise SnapshotValidationError(f"invalid class id ({label_path}:{lineno})") from exc
-        if class_id < 0 or class_id not in class_names:
-            raise SnapshotValidationError(f"class id not in class names ({label_path}:{lineno})")
-        try:
-            x_center, y_center, width, height = (float(v) for v in parts[1:])
-        except ValueError as exc:
-            raise SnapshotValidationError(f"invalid coordinate ({label_path}:{lineno})") from exc
-        if not all(math.isfinite(v) for v in (x_center, y_center, width, height)):
-            raise SnapshotValidationError(f"non-finite coordinate ({label_path}:{lineno})")
-        if not (0.0 <= x_center <= 1.0 and 0.0 <= y_center <= 1.0):
-            raise SnapshotValidationError(f"center out of [0,1] ({label_path}:{lineno})")
-        if not (0.0 < width <= 1.0 and 0.0 < height <= 1.0):
-            raise SnapshotValidationError(f"width/height must be in (0,1] ({label_path}:{lineno})")
-
-
 def _walk_images(base: Path, root: Path, split: str | None) -> list[tuple[Path, str | None]]:
     """Yield (image_path, split) pairs for supported images under ``base``.
 
@@ -176,11 +131,16 @@ def _walk_images(base: Path, root: Path, split: str | None) -> list[tuple[Path, 
     return found
 
 
-def discover_samples(source_dir: Path, class_names: dict[int, str]) -> tuple[str, tuple[SourceSample, ...]]:
-    """Discover and validate Detect samples under ``source_dir``.
+def discover_samples_with_audit(
+    source_dir: Path,
+    class_names: dict[int, str],
+) -> tuple[str, tuple[SourceSample, ...], DatasetAudit]:
+    """Discover samples and apply the official 8.3.253 audit rules.
 
-    Returns ``(source_layout, samples)`` where ``source_layout`` is ``"flat"``
-    or ``"presplit"`` and samples are sorted by their canonical relative path.
+    A pair the locked ``verify_image_label`` would reject is skipped as a whole
+    image; it is never partially repaired or truncated. Missing and empty
+    labels remain valid background images. Duplicate label rows are recorded
+    but kept byte-for-byte (training de-duplicates them at load time).
     """
     if not source_dir.exists():
         raise SnapshotValidationError(f"source directory does not exist: {source_dir}")
@@ -201,43 +161,82 @@ def discover_samples(source_dir: Path, class_names: dict[int, str]) -> tuple[str
     else:
         images = _walk_images(source_root, source_root, None)
 
-    if len(images) < 2:
-        raise SnapshotValidationError("snapshot requires at least two images")
+    if not images:
+        raise SnapshotValidationError("snapshot requires at least two usable images")
 
     samples: list[SourceSample] = []
+    audits: list[SampleAudit] = []
+    num_classes = len(class_names)
     for image_path, split in images:
         _reject_reparse_up_to(image_path, source_root)
-        label_path, relative_label = _find_label(image_path, source_root)
+        label_path, relative_label = find_label_for_image(image_path, source_root)
         if label_path is not None:
             _reject_reparse_up_to(label_path, source_root)
+
+        relative_image = image_path.relative_to(source_root).as_posix()
+        result = audit_image_label(image_path, label_path, num_classes)
+        audits.append(SampleAudit(
+            relative_image=relative_image,
+            relative_label=relative_label,
+            ok=result.ok,
+            reason_code=result.reason_code,
+            reason=result.reason,
+            line=result.line,
+            duplicate_rows=result.duplicate_rows,
+            is_background=result.is_background,
+            image_width=result.image_width,
+            image_height=result.image_height,
+            label_found=result.label_found,
+        ))
+        if not result.ok:
+            continue
 
         image_size = os.path.getsize(image_path)
         image_sha256 = sha256_file(image_path)
         label_size = None
         label_sha256 = None
-        is_background = True
-        if label_path is not None:
+        if label_path is not None and result.label_found:
             label_size = os.path.getsize(label_path)
             label_sha256 = sha256_file(label_path)
-            content = label_path.read_text(encoding="utf-8", errors="replace")
-            is_background = content.strip() == ""
-            if not is_background:
-                _validate_label_content(content, class_names, str(label_path))
 
         samples.append(SourceSample(
             source_image=image_path,
-            relative_image=image_path.relative_to(source_root).as_posix(),
+            relative_image=relative_image,
             relative_label=relative_label,
             split=split,
-            is_background=is_background,
+            is_background=result.is_background,
             image_size=image_size,
             label_size=label_size,
             image_sha256=image_sha256,
             label_sha256=label_sha256,
         ))
 
+    usable = len(samples)
+    if usable < 2:
+        skipped = len(audits) - usable
+        raise SnapshotValidationError(
+            f"snapshot requires at least two usable images (skipped {skipped} of {len(audits)})"
+        )
+
     samples.sort(key=lambda s: s.relative_image)
-    return layout, tuple(samples)
+    audits.sort(key=lambda a: a.relative_image)
+    background = sum(1 for a in audits if a.ok and a.is_background)
+    dataset_audit = DatasetAudit(
+        layout=layout,
+        total_images=len(audits),
+        usable_images=usable,
+        skipped_images=len(audits) - usable,
+        background_images=background,
+        duplicate_rows=sum(a.duplicate_rows for a in audits),
+        samples=tuple(audits),
+    )
+    return layout, tuple(samples), dataset_audit
+
+
+def discover_samples(source_dir: Path, class_names: dict[int, str]) -> tuple[str, tuple[SourceSample, ...]]:
+    """Discover samples (backwards-compatible two-value form)."""
+    layout, samples, _audit = discover_samples_with_audit(source_dir, class_names)
+    return layout, samples
 
 
 @dataclass(frozen=True)
@@ -255,6 +254,7 @@ class SnapshotPlan:
     samples: tuple[SnapshotSample, ...]
     snapshot_id: str
     manifest_digest: str
+    label_audit: dict
 
 
 def _ratio_str(val_ratio: float) -> str:
@@ -378,11 +378,14 @@ def _compute_manifest_digest(
     val_count: int,
     background_count: int,
     total_bytes: int,
+    label_audit: dict | None = None,
 ) -> str:
     """Canonical digest over the manifest payload that excludes volatile fields.
 
     ``created_at``, ``source_root``, and ``manifest_digest`` itself never enter
-    the digest, keeping it stable across local paths and creation times.
+    the digest, keeping it stable across local paths and creation times. The
+    audit block is metadata; it is included so the published manifest cannot be
+    altered without detection.
     """
     payload = {
         "schema_version": SCHEMA_VERSION,
@@ -395,6 +398,7 @@ def _compute_manifest_digest(
         "background_count": background_count,
         "total_bytes": total_bytes,
         "samples": [_sample_manifest_dict(s) for s in plan_samples],
+        "label_audit": label_audit or {},
     }
     return hashlib.sha256(_canonical_json_bytes(payload)).hexdigest()
 
@@ -412,7 +416,7 @@ def build_snapshot_plan(
         raise SnapshotValidationError("val_ratio must be a number in (0, 1)")
 
     source_root = source_dir.resolve(strict=True)
-    layout, source_samples = discover_samples(source_dir, class_names)
+    layout, source_samples, dataset_audit = discover_samples_with_audit(source_dir, class_names)
     assigned, train_count, val_count = _assign_splits(source_samples, layout, val_ratio, seed)
 
     plan_samples: list[SnapshotSample] = []
@@ -444,9 +448,13 @@ def build_snapshot_plan(
 
     plan_samples_tuple = tuple(plan_samples)
     snapshot_id = _compute_snapshot_id(layout, seed, val_ratio, plan_samples_tuple, class_names)
+    label_audit = {
+        **dataset_audit.summary(),
+        "skipped": dataset_audit.skipped_details(),
+    }
     manifest_digest = _compute_manifest_digest(
         snapshot_id, layout, seed, val_ratio, plan_samples_tuple,
-        train_count, val_count, background_count, total_bytes,
+        train_count, val_count, background_count, total_bytes, label_audit,
     )
     return SnapshotPlan(
         source_root=source_root,
@@ -460,6 +468,7 @@ def build_snapshot_plan(
         samples=plan_samples_tuple,
         snapshot_id=snapshot_id,
         manifest_digest=manifest_digest,
+        label_audit=label_audit,
     )
 
 
@@ -566,6 +575,7 @@ def _write_manifest(manifest_path: Path, plan: SnapshotPlan) -> None:
         "background_count": plan.background_count,
         "total_bytes": plan.total_bytes,
         "samples": [_sample_manifest_dict(s) for s in plan.samples],
+        "label_audit": plan.label_audit,
         "manifest_digest": plan.manifest_digest,
     }
     text = json.dumps(manifest, ensure_ascii=False, indent=2)
@@ -633,6 +643,7 @@ def _result_from_plan(plan: SnapshotPlan, final_dir: Path, reused: bool) -> Data
         manifest_digest=plan.manifest_digest,
         reused=reused,
         samples=plan.samples,
+        label_audit=dict(plan.label_audit),
     )
 
 
@@ -889,4 +900,5 @@ def validate_dataset_snapshot(
         manifest_digest=manifest["manifest_digest"],
         reused=False,
         samples=tuple(samples),
+        label_audit=manifest.get("label_audit", {}),
     )

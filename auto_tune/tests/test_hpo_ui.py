@@ -83,8 +83,10 @@ def test_hpo_config_defaults_and_ranges():
     assert 'id="hpoModelSelect"' in html                     # local .pt selector
     # 第四轮：主界面不再提供可编辑的物理路径输入
     assert 'id="hpoModelPath"' not in html
-    assert 'value="10" min="1" max="100"' in html            # budget
-    assert 'value="30" min="1" max="1000"' in html           # epochs
+    assert 'value="5" min="1" max="100"' in html             # budget
+    assert 'value="25" min="1" max="1000"' in html           # epochs
+    assert 'id="hpoTrainRatio"' in html
+    assert 'value="50" min="10" max="100" step="1"' in html  # exploration ratio
     assert 'value="42" min="0" max="2147483647"' in html     # seed
     assert 'value="16" min="1" max="256"' in html            # batch
     assert 'value="640" min="32" max="2048" step="32"' in html  # imgsz

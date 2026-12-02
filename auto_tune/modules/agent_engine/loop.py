@@ -40,6 +40,10 @@ from .round_policy import (
     evaluate_round,
 )
 from .audit import TuningAuditSession, atomic_write_json
+from auto_tune.modules.dataset_snapshot.cache_guard import (
+    DerivedCacheError,
+    purge_derived_dataset_caches,
+)
 from auto_tune.modules.train_analyzer.results_parser import parse_results_csv
 from auto_tune.modules.train_analyzer.training_finalizer import finalize_training_run
 from auto_tune.modules.agent_engine.training_log import (
@@ -716,6 +720,108 @@ def _best_effort_final_summary(tuning_result: dict, audit: TuningAuditSession) -
         logger.exception("best-effort final summary failed")
 
 
+# Conditions confirmed before the run starts are frozen for every iteration.
+# They enter the decision context (base_args) and are re-asserted after the
+# guardrails, so the LLM never analyses inherited n/320/2 while the command
+# actually runs m/640/16.
+_FROZEN_TRAINING_KEYS = ("model", "imgsz", "batch")
+
+
+def _apply_training_conditions(base_args: dict, conditions: dict | None) -> dict:
+    applied = dict(base_args)
+    if not conditions:
+        return applied
+    for key in _FROZEN_TRAINING_KEYS:
+        if conditions.get(key) is not None:
+            applied[key] = conditions[key]
+    return applied
+
+
+def _public_training_conditions(conditions: dict | None) -> dict | None:
+    """Client-safe projection: model id/name, never a server path."""
+    if not conditions:
+        return None
+    return {
+        "model_id": conditions.get("model_id"),
+        "model_name": conditions.get("model_name"),
+        "imgsz": conditions.get("imgsz"),
+        "batch": conditions.get("batch"),
+        "reference": dict(conditions.get("reference") or {}),
+        "differences": dict(conditions.get("differences") or {}),
+    }
+
+
+def _strip_frozen_conditions(changes: dict, overrides: dict,
+                             conditions: dict | None):
+    """Remove frozen keys from an LLM decision; returns warnings for the audit."""
+    if not conditions:
+        return dict(changes or {}), dict(overrides or {}), []
+    frozen = {key for key in _FROZEN_TRAINING_KEYS
+              if conditions.get(key) is not None}
+    warnings = []
+    stripped_changes = {}
+    for key, value in (changes or {}).items():
+        if key in frozen:
+            warnings.append(
+                f"training condition '{key}' is frozen for this run; "
+                f"suggested {value!r} was not applied")
+        else:
+            stripped_changes[key] = value
+    stripped_overrides = {}
+    for key, value in (overrides or {}).items():
+        if key in frozen:
+            warnings.append(
+                f"training condition '{key}' is frozen for this run; "
+                f"override {value!r} was not applied")
+        else:
+            stripped_overrides[key] = value
+    return stripped_changes, stripped_overrides, warnings
+
+
+def _verify_train_subset_before_launch(binding, reference_dataset) -> None:
+    """Re-hash the frozen train subset immediately before a real launch."""
+    if binding is None:
+        return
+    from pathlib import Path
+
+    from auto_tune.modules.hpo.subset import validate_train_subset
+
+    snapshot_path = None
+    source_yaml = None
+    if reference_dataset is not None:
+        source_yaml = str(getattr(reference_dataset, "data_yaml_path", "") or "") or None
+        if source_yaml:
+            snapshot_path = str(Path(source_yaml).parent)
+    validate_train_subset(
+        binding,
+        snapshot_path=snapshot_path,
+        source_data_yaml_path=source_yaml,
+        verify_content=True,
+    )
+
+
+def _controlled_dataset_cache_roots(reference_dataset,
+                                    train_subset_binding,
+                                    data_yaml=None) -> list:
+    """Frozen dataset roots whose derived caches must be rebuilt at launch."""
+    from pathlib import Path
+
+    roots = []
+    if reference_dataset is not None:
+        bound_yaml = getattr(reference_dataset, "data_yaml_path", None)
+        if bound_yaml:
+            roots.append(Path(bound_yaml).parent)
+    if train_subset_binding is not None:
+        roots.append(Path(train_subset_binding.subset_path))
+    if not roots and data_yaml:
+        # Legacy CLI path without a frozen binding: only a manifest-bearing
+        # snapshot is a controlled scope; arbitrary directories are skipped.
+        candidate = Path(data_yaml).parent
+        if (candidate / "manifest.json").is_file():
+            roots.append(candidate)
+    return roots
+
+
 def run_tuning_loop(
     config: dict,
     reference_run: str | None = None,
@@ -732,6 +838,11 @@ def run_tuning_loop(
     runtime_run_id: str | None = None,
     local_index_service=None,
     reference_dataset=None,
+    train_data_yaml: str | None = None,
+    train_ratio_percent: int = 100,
+    train_subset_summary: dict | None = None,
+    train_subset_binding=None,
+    training_conditions: dict | None = None,
 ) -> dict:
     """Run the complete auto-tuning loop.
 
@@ -829,6 +940,14 @@ def run_tuning_loop(
         # Public-safe projection of the frozen reference dataset resolution.
         # Absolute data_yaml_path is never included here.
         "reference_dataset": _reference_dataset_public(reference_dataset),
+        # Exploration ratio is fixed for the whole task; 100 means the full
+        # bound snapshot train split (no subset). The validation split is never
+        # subsampled. ``train_subset`` is the traceable derived identity.
+        "train_ratio_percent": train_ratio_percent,
+        "train_subset": train_subset_summary,
+        # Public-safe projection of the conditions confirmed before the run
+        # (model id/name, size, batch, reference original, differences).
+        "training_conditions": _public_training_conditions(training_conditions),
         # Internal only: never serialized to clients; used by best-effort
         # finalization on early-exit paths.
         "_config": config,
@@ -916,6 +1035,9 @@ def run_tuning_loop(
             # ── Step 2: Freeze the FactPackage before any LLM call ──
             ref_dir = os.path.join(detect_dir, reference_run) if reference_run else None
             base_args = read_args_yaml(ref_dir) if (ref_dir and os.path.isdir(ref_dir)) else {}
+            # Conditions confirmed before the run replace the reference values in
+            # the decision context, so the LLM analyses exactly what will run.
+            base_args = _apply_training_conditions(base_args, training_conditions)
             before_metrics, metrics_source = _read_reference_before_metrics(reference_run, detect_dir)
             try:
                 fact_package = build_tuning_fact_package(
@@ -991,13 +1113,22 @@ def run_tuning_loop(
                     combined_params.update(decision["hyperparameter_changes"])
                 if decision.get("training_overrides"):
                     combined_params["_overrides"] = decision["training_overrides"]
-                if on_progress:
+                # Only a decision that passed the contract may be described as a
+                # real parameter outcome. A rejected decision (including one that
+                # retried and still failed) must never be reported as "no
+                # adjustment needed"; its stable failure code is emitted below.
+                if on_progress and not decision.get("error"):
                     if combined_params:
                         on_progress(iteration, f"参数变更: {json.dumps(combined_params, ensure_ascii=False)}",
                                     step="decision", params=combined_params)
                     else:
                         on_progress(iteration, "决策层：AI 判断当前超参数无需调整，沿用原有参数",
                                     step="decision", params={"_keep_params": True, "reason": "AI 判断无需调整超参数"})
+                elif on_progress:
+                    # Stable, provider-independent code only: never surface an
+                    # untrusted raw model message as if it were a real outcome.
+                    on_progress(iteration, f"决策校验失败: {decision['error']}",
+                                step="decision", level="error")
             iter_result.decision = decision
 
             decision_validation = decision.get("validation") or {
@@ -1046,10 +1177,19 @@ def run_tuning_loop(
             changes = decision.get("hyperparameter_changes", {})
             overrides = decision.get("training_overrides", {})
             dataset_info = perception.get("dataset", {})
+            # Model/imgsz/batch confirmed before the run are frozen: an LLM
+            # suggestion for those keys is recorded but never applied.
+            changes, overrides, frozen_warnings = _strip_frozen_conditions(
+                changes, overrides, training_conditions)
 
             merged, guard_result = sanitize_and_merge_tuning_params(
                 base_args, changes, overrides, dataset_info
             )
+            if frozen_warnings:
+                try:
+                    guard_result.warnings.extend(frozen_warnings)
+                except AttributeError:
+                    pass
             iter_result.guard_result = guard_result
             audit.update_iteration(iteration, guardrails={
                 "valid": guard_result.valid,
@@ -1063,6 +1203,13 @@ def run_tuning_loop(
                 failure = _persist_iteration_failure(audit, iteration, "guardrails", "guardrail_rejected", err_msg)
                 _abort_tuning(tuning_result, iter_result, audit, iteration, failure, history, log_dir, on_progress)
                 return tuning_result
+
+            # Re-assert the confirmed conditions after guardrails/merge so the
+            # written args and exact command always match what was confirmed.
+            if training_conditions:
+                for key in _FROZEN_TRAINING_KEYS:
+                    if training_conditions.get(key) is not None:
+                        merged[key] = training_conditions[key]
 
             iter_result.merged_params = merged
 
@@ -1144,11 +1291,46 @@ def run_tuning_loop(
             # snapshot and never consults the global latest_dataset. When no
             # resolution was frozen (dry-run plan only) the reference args.yaml
             # data is left untouched and the plan stays not-executable.
-            if reference_dataset is not None:
+            if train_data_yaml is not None:
+                # One fixed, class-covering train-only subset for every round;
+                # the validation split inside it is the full snapshot val.
+                merged["data"] = train_data_yaml
+            elif reference_dataset is not None:
                 merged["data"] = str(reference_dataset.data_yaml_path)
             if on_progress:
                 on_progress(iteration, f"执行层：启动训练 {merged.get('model', 'yolov8')}", step="execute")
             output_dir = os.path.join(detect_dir, train_name)
+
+            # Real launch boundary: every round re-verifies the frozen train
+            # subset content, so a replaced same-size sample is never trained.
+            if train_subset_binding is not None:
+                try:
+                    _verify_train_subset_before_launch(
+                        train_subset_binding, reference_dataset)
+                except Exception:
+                    failure = _persist_iteration_failure(
+                        audit, iteration, "subset", "subset_binding_error",
+                        "训练数据子集校验失败或已被修改，未启动训练。")
+                    _abort_tuning(tuning_result, iter_result, audit, iteration,
+                                  failure, history, log_dir, on_progress)
+                    return tuning_result
+
+            # Ultralytics trusts labels/<split>.cache on a path/size hash; a
+            # tampered pickle would bypass the frozen labels. Drop the derived
+            # caches for this round; the training subprocess rebuilds them from
+            # the already-verified frozen labels.
+            try:
+                purge_derived_dataset_caches(
+                    _controlled_dataset_cache_roots(
+                        reference_dataset, train_subset_binding,
+                        merged.get("data")))
+            except DerivedCacheError:
+                failure = _persist_iteration_failure(
+                    audit, iteration, "preflight", "dataset_cache_error",
+                    "训练数据派生缓存不可信，未启动训练。")
+                _abort_tuning(tuning_result, iter_result, audit, iteration,
+                              failure, history, log_dir, on_progress)
+                return tuning_result
 
             # ── Preflight before creating the output directory ──
             reference_dir = os.path.join(detect_dir, reference_run) if reference_run else None
@@ -1554,7 +1736,7 @@ def run_tuning_loop(
                 f"Recall={best_m.get('recall')}",
             )
     else:
-        tuning_result["error"] = f"已达最大重试次数 ({max_retries})，所有尝试均未成功"
+        tuning_result["error"] = f"已达最大调优迭代次数 ({max_retries})，所有尝试均未成功"
         failure = _failure("loop", "retries_exhausted", tuning_result["error"])
         audit.finalize("failed", failure)
         tuning_result["failure"] = failure

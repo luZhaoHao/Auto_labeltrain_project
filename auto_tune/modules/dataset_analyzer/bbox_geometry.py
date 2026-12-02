@@ -1,33 +1,91 @@
 """Bounding box geometry analysis for YOLO-format labels."""
 
+import math
+from pathlib import Path
+
 import numpy as np
 
 
-def parse_yolo_label(label_path: str, img_width: int, img_height: int) -> list[dict]:
-    """Parse YOLO-format label file.
+def _segments_to_boxes(segments: list[np.ndarray]) -> np.ndarray:
+    """Exact copy of ``ultralytics.utils.ops.segments2boxes`` (xyxy -> xywh)."""
+    boxes = []
+    for segment in segments:
+        x, y = segment.T
+        boxes.append([x.min(), y.min(), x.max(), y.max()])
+    raw = np.array(boxes)
+    out = np.empty_like(raw)
+    out[..., 0] = (raw[..., 0] + raw[..., 2]) / 2
+    out[..., 1] = (raw[..., 1] + raw[..., 3]) / 2
+    out[..., 2] = raw[..., 2] - raw[..., 0]
+    out[..., 3] = raw[..., 3] - raw[..., 1]
+    return out
 
-    Each line: class_id x_center y_center width height (normalized [0,1]).
+
+def effective_label_rows(label_path) -> np.ndarray:
+    """Effective targets exactly like locked Ultralytics 8.3.253.
+
+    ``verify_image_label`` loads every row into a float32 matrix (polygon rows
+    are converted to their enclosing box first) and removes duplicates with
+    ``np.unique(matrix, axis=0)``. Rows that differ only in numeric formatting
+    (``0.5`` vs ``0.500``) are therefore the *same* target, while two different
+    polygons that convert to the same box are also one target. Returns an
+    ``(N, 5)`` float32 array; unreadable/invalid files yield an empty array.
+    """
+    try:
+        text = Path(label_path).read_text(encoding="utf-8")
+    except (OSError, UnicodeDecodeError):
+        return np.zeros((0, 5), dtype=np.float32)
+    rows = [line.split() for line in text.strip().splitlines() if len(line)]
+    if not rows:
+        return np.zeros((0, 5), dtype=np.float32)
+    try:
+        if any(len(row) > 6 for row in rows):  # is segment
+            classes = np.array([row[0] for row in rows], dtype=np.float32)
+            segments = [np.array(row[1:], dtype=np.float32).reshape(-1, 2)
+                        for row in rows]
+            converted = np.concatenate(
+                (classes.reshape(-1, 1), _segments_to_boxes(segments)), 1)
+            matrix = np.array(converted, dtype=np.float32)
+        else:
+            matrix = np.array(rows, dtype=np.float32)
+    except (TypeError, ValueError):
+        return np.zeros((0, 5), dtype=np.float32)
+    if matrix.ndim != 2 or matrix.shape[1] != 5:
+        return np.zeros((0, 5), dtype=np.float32)
+    _, index = np.unique(matrix, axis=0, return_index=True)
+    return matrix[index]
+
+
+def parse_yolo_label(label_path: str, img_width: int, img_height: int) -> list[dict]:
+    """Parse YOLO-format label file with official effective-target semantics.
+
+    Each row: class_id x_center y_center width height (normalized [0,1]).
+    Duplicate rows (after exact float32 comparison, including polygon rows
+    converted to their enclosing box) count once, matching training.
 
     Returns list of dicts with absolute pixel coordinates.
     """
     boxes = []
-    with open(label_path, encoding="utf-8") as f:
-        for line in f:
-            parts = line.strip().split()
-            if len(parts) != 5:
-                continue
-            cls_id = int(parts[0])
-            x_c = float(parts[1]) * img_width
-            y_c = float(parts[2]) * img_height
-            w = float(parts[3]) * img_width
-            h = float(parts[4]) * img_height
-            boxes.append({
-                "class_id": cls_id,
-                "x_center": x_c, "y_center": y_c,
-                "width": w, "height": h,
-                "area": w * h,
-                "aspect_ratio": w / h if h > 0 else 0,
-            })
+    matrix = effective_label_rows(label_path)
+    for row in matrix:
+        class_value = float(row[0])
+        if not math.isfinite(class_value) or not class_value.is_integer():
+            continue
+        cls_id = int(class_value)
+        x_c, y_c, w, h = (float(value) for value in row[1:])
+        if not all(math.isfinite(v) for v in (x_c, y_c, w, h)):
+            continue
+        x_c *= img_width
+        y_c *= img_height
+        w *= img_width
+        h *= img_height
+        boxes.append({
+            "class_id": cls_id,
+            "x_center": x_c, "y_center": y_c,
+            "width": w, "height": h,
+            "area": w * h,
+            "aspect_ratio": w / h if h > 0 else 0,
+        })
     return boxes
 
 

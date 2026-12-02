@@ -117,7 +117,11 @@ def _extract_log_helpers_js() -> str:
         latest_dataset=None,
     )
     start = html.index("// ── S1.1 shared log-layering helpers")
-    end = html.index("(function() {\n  var tuningForm", start)
+    # Explicit end marker: the shared log helpers are followed by unrelated
+    # legacy UI functions whose innerHTML (pre-dating this contract) must not
+    # be attributed to the log layer. The "no innerHTML" assertion still covers
+    # exactly the same S1.1 helper block.
+    end = html.index("// ── END S1.1 shared log-layering helpers", start)
     return html[start:end]
 
 

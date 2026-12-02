@@ -1,5 +1,9 @@
 """Immutable dataset snapshot domain (Studio S1.2)."""
 
+from .cache_guard import (
+    DerivedCacheError,
+    purge_derived_dataset_caches,
+)
 from .models import (
     DatasetSnapshot,
     SnapshotConflictError,
@@ -21,6 +25,8 @@ from .service import (
 )
 
 __all__ = [
+    "DerivedCacheError",
+    "purge_derived_dataset_caches",
     "DatasetSnapshot",
     "SnapshotSample",
     "SnapshotError",

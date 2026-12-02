@@ -31,6 +31,7 @@ from .models import (
 from .sampler import sample_next
 from .search_space import validate_candidate
 from .storage import StudyStore, _is_reparse_point, reject_link_chain
+from .subset import build_train_subset, validate_train_subset
 from .validation import check_success_evidence
 
 
@@ -104,6 +105,15 @@ class HpoService:
         environment = EnvironmentSnapshot(**_current_environment())
         now = utc_now_iso()
         study_id = "hpo_" + uuid.uuid4().hex
+        # Freeze the exploration subset before any study file exists: a refused
+        # ratio/class-coverage request must leave zero studies and zero runs.
+        train_subset = build_train_subset(
+            snapshot,
+            study_config.train_ratio_percent,
+            study_config.seed,
+            subset_root=self._root.parent / "subsets",
+            study_id=study_id,
+        )
         record = StudyRecord(
             study_id=study_id,
             config=study_config,
@@ -114,6 +124,7 @@ class HpoService:
             model_binding=model_binding,
             environment=environment,
             trials=[],
+            train_subset=train_subset,
         )
 
         study_dir = self._root / study_id
@@ -162,16 +173,20 @@ class HpoService:
             record = self._store.read(study_id)
         return record.model_copy(deep=True)
 
-    def validate_binding(self, study_id: str) -> None:
+    def validate_binding(self, study_id: str, *,
+                         verify_subset_content: bool = False) -> None:
         """公开只读绑定/环境复验，供执行器在幂等 PENDING 启动前逐文件检查。
 
         与 ask 内部校验一致：环境漂移抛 HPO_VERSION_MISMATCH，数据集快照或模型
         内容变化抛 HPO_BINDING_MISMATCH。不采样、不写盘。
+
+        ``verify_subset_content`` 只在**真实训练启动前**置位：逐文件复核子集
+        图像/标签内容摘要。采样/只读路径只做元数据校验，避免每次请求重复扫描。
         """
         with self._store.locked(study_id):
             record = self._store.read(study_id)
             self._check_environment(record)
-            self._check_binding(record)
+            self._check_binding(record, verify_subset_content=verify_subset_content)
 
     # ── 候选生成 ────────────────────────────────────────────────────
 
@@ -264,7 +279,8 @@ class HpoService:
             raise HpoError("HPO_VERSION_MISMATCH",
                            "Optuna/NumPy environment changed; refusing new candidates")
 
-    def _check_binding(self, record: StudyRecord) -> None:
+    def _check_binding(self, record: StudyRecord, *,
+                       verify_subset_content: bool = False) -> None:
         binding = record.snapshot_binding
         try:
             validated = validate_dataset_snapshot(Path(binding.snapshot_path))
@@ -275,6 +291,17 @@ class HpoService:
                 or validated.manifest_digest != binding.manifest_digest):
             raise HpoError("HPO_BINDING_MISMATCH",
                            "dataset snapshot binding changed")
+
+        if record.train_subset is not None:
+            # Old hpo-subset-v1 records carry no frozen source paths, so the
+            # study's own SnapshotBinding is supplied explicitly. A binding that
+            # cannot be re-verified is refused instead of accepted by default.
+            validate_train_subset(
+                record.train_subset,
+                snapshot_path=binding.snapshot_path,
+                source_data_yaml_path=binding.data_yaml_path,
+                verify_content=verify_subset_content,
+            )
 
         model = record.model_binding
         mpath = Path(model.model_path)

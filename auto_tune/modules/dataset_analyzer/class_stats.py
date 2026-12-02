@@ -2,9 +2,17 @@
 
 from collections import Counter
 
+import numpy as np
+
+from .bbox_geometry import effective_label_rows
+
 
 def compute_class_distribution(label_files: list[str]) -> dict[int, int]:
     """Count class instances across all label files.
+
+    Uses the same float32 matrix and ``np.unique(axis=0)`` de-duplication as
+    locked Ultralytics 8.3.253, so formatting-only differences and polygons
+    converted to the same box count once — matching what training actually uses.
 
     Args:
         label_files: list of paths to YOLO-format .txt label files.
@@ -14,11 +22,11 @@ def compute_class_distribution(label_files: list[str]) -> dict[int, int]:
     """
     counter = Counter()
     for path in label_files:
-        with open(path, encoding="utf-8") as f:
-            for line in f:
-                parts = line.strip().split()
-                if len(parts) == 5:
-                    counter[int(parts[0])] += 1
+        for row in effective_label_rows(path):
+            value = float(row[0])
+            if not np.isfinite(value) or not value.is_integer() or value < 0:
+                continue
+            counter[int(value)] += 1
     return dict(counter)
 
 

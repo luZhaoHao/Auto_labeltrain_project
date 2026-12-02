@@ -391,6 +391,63 @@ def test_loop_before_metrics_read_from_reference_results_csv(tmp_path, monkeypat
     assert it["result"]["metric_delta"]["recall"] == round(0.60 - 0.57692, 10)
 
 
+def test_confirmed_training_conditions_enter_context_and_stay_frozen(
+        tmp_path, monkeypatch):
+    """LLM context/command must use the confirmed conditions, never stale n/320/2."""
+    seen = {}
+
+    def fake_fact(perception, reference_run, base_args, before, source):
+        seen["base_args"] = dict(base_args)
+        return _valid_fact_package()
+
+    monkeypatch.setattr(loop, "build_tuning_fact_package", fake_fact)
+    detect_dir = tmp_path / "detect"
+    run_dir = detect_dir / "train1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "args.yaml").write_text(
+        "model: yolov8n.pt\ndata: x.yaml\nimgsz: 320\nbatch: 2\nepochs: 10\n",
+        encoding="utf-8")
+    (run_dir / "results.csv").write_text(
+        "epoch, metrics/mAP50(B)\n0, 0.1\n", encoding="utf-8")
+    monkeypatch.setattr(loop, "find_detect_dir", lambda: str(detect_dir))
+    monkeypatch.setattr(loop, "build_perception",
+                        lambda **k: {"dataset": {"total_images": 5}})
+    monkeypatch.setattr(loop, "decide_hyperparameters", lambda *a, **k: {
+        "diagnosis": "x", "action": "y",
+        "hyperparameter_changes": {"lr0": 0.002, "imgsz": 1280, "batch": 64},
+        "training_overrides": {"epochs": 50},
+        "raw_response": "{}", "error": None})
+    conditions = {
+        "model": str(tmp_path / "yolov8m.pt"),
+        "model_id": "sha256:" + "c" * 64,
+        "model_name": "yolov8m.pt",
+        "imgsz": 640, "batch": 16,
+        "reference": {"model": "yolov8n.pt", "imgsz": 320, "batch": 2},
+        "differences": {"model": {"reference": "yolov8n.pt",
+                                  "confirmed": "yolov8m.pt"},
+                        "imgsz": {"reference": 320, "confirmed": 640},
+                        "batch": {"reference": 2, "confirmed": 16}},
+    }
+    result = run_tuning_loop(
+        {"probe": {"max_retries": 1}}, reference_run="train1",
+        log_dir=str(tmp_path), skip_execute=True,
+        training_conditions=conditions)
+
+    # The decision context saw exactly what will run.
+    assert seen["base_args"]["model"] == conditions["model"]
+    assert seen["base_args"]["imgsz"] == 640
+    assert seen["base_args"]["batch"] == 16
+    # LLM suggestions for the frozen keys never reach the applied command.
+    iteration = result["iterations"][0]
+    assert iteration["merged_params"]["imgsz"] == 640
+    assert iteration["merged_params"]["batch"] == 16
+    assert any("frozen" in warning
+               for warning in iteration["guard_results"]["warnings"])
+    public = result["training_conditions"]
+    assert public["model_name"] == "yolov8m.pt"
+    assert "model" not in public
+
+
 def test_loop_reference_baseline_ignores_global_best(tmp_path, monkeypatch):
     """Baseline must bind to reference_run, not the global-best run summary."""
     _mock_fact_package(monkeypatch)
@@ -1230,6 +1287,82 @@ def test_contract_failure_never_builds_command_or_launches(
     assert train_calls == []
     assert result["failure"]["error_type"] == error_type
     assert result["failure"]["stage"] == "decision"
+
+
+@pytest.mark.parametrize("error_code", [
+    "DECISION_SCHEMA_INVALID",
+    "DECISION_EVIDENCE_MISSING",
+])
+def test_contract_failure_never_claims_no_adjustment_needed(
+    tmp_path, monkeypatch, error_code
+):
+    """A rejected decision must report the stable failure code, not pretend the
+    AI decided the current hyperparameters need no adjustment."""
+    _mock_fact_package(monkeypatch)
+    monkeypatch.setattr(
+        "auto_tune.modules.agent_engine.loop.build_perception",
+        lambda **kwargs: {"dataset": {"total_images": 10}},
+    )
+    monkeypatch.setattr(
+        "auto_tune.modules.agent_engine.loop.decide_hyperparameters",
+        lambda *args, **kwargs: _contract_failure_decision(error_code),
+    )
+    monkeypatch.setattr(
+        "auto_tune.modules.agent_engine.loop.launch_training",
+        lambda *args, **kwargs: pytest.fail("a rejected decision must not launch"),
+    )
+
+    events = []
+
+    def on_progress(iteration, message, **kwargs):
+        events.append(message)
+
+    result = run_tuning_loop(
+        {"probe": {"max_retries": 1}}, reference_run=None,
+        log_dir=str(tmp_path), on_progress=on_progress,
+    )
+
+    assert not any("无需调整" in m or "保持原有参数" in m for m in events), events
+    assert any(("决策校验失败" in m and error_code in m) for m in events), events
+    assert result["failure"]["error_type"].startswith("decision_")
+
+
+def test_a_valid_no_change_decision_still_reports_no_adjustment(
+    tmp_path, monkeypatch
+):
+    """Control: the legitimate no-change path keeps its explanatory message."""
+    _mock_fact_package(monkeypatch)
+    monkeypatch.setattr(
+        "auto_tune.modules.agent_engine.loop.build_perception",
+        lambda **kwargs: {"dataset": {"total_images": 10}},
+    )
+    monkeypatch.setattr(
+        "auto_tune.modules.agent_engine.loop.decide_hyperparameters",
+        lambda *args, **kwargs: {
+            "diagnosis": "stable", "action": "keep_params",
+            "hyperparameter_changes": {}, "training_overrides": {},
+            "raw_response": "{}", "error": None, "retried": False,
+            "schema_version": "1.0", "fact_package_id": "sha256:test",
+            "evidence_ids": {},
+            "validation": {
+                "valid": True, "error_code": None, "error_detail": None,
+                "retried": False, "referenced_fact_ids": [],
+            },
+        },
+    )
+
+    events = []
+
+    def on_progress(iteration, message, **kwargs):
+        events.append(message)
+
+    result = run_tuning_loop(
+        {"probe": {"max_retries": 1}}, reference_run=None,
+        log_dir=str(tmp_path), on_progress=on_progress, skip_execute=True,
+    )
+
+    assert result["failure"] is None, result.get("failure")
+    assert any("无需调整" in m for m in events), events
 
 
 def test_second_retry_failure_never_launches(tmp_path, monkeypatch):

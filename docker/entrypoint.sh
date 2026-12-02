@@ -33,11 +33,12 @@ export AUTO_TUNE_PORT="${AUTO_TUNE_PORT:-8000}"
 export AUTO_TUNE_CREDENTIALS_PATH="${AUTO_TUNE_CREDENTIALS_PATH:-/data/secrets/credentials.json}"
 # The directories the folder pickers may browse. The container has no drives and
 # the configuration ships no allowed root, so without this a bare `docker run`
-# would offer an empty picker. Both are mounted directories: the dataset share
-# the product only reads, and /opt/auto-tune/detect where every training run is
-# written. The product accepts exactly these two and nothing else, and the
-# start-up refuses a value that is not exactly this pair.
-export AUTO_TUNE_INPUT_ALLOWED_ROOTS="${AUTO_TUNE_INPUT_ALLOWED_ROOTS:-/data/datasets;/opt/auto-tune/detect}"
+# would offer an empty picker. All three are mounted directories: the dataset
+# share and the server-home range are inputs the product only reads, and
+# /opt/auto-tune/detect is where every training run is written. The product
+# accepts exactly these three and nothing else, and the start-up refuses a value
+# that does not cover them all.
+export AUTO_TUNE_INPUT_ALLOWED_ROOTS="${AUTO_TUNE_INPUT_ALLOWED_ROOTS:-/data/datasets;/opt/auto-tune/detect;/data/home}"
 
 # The base image leaves HOME=/root behind, but the Studio runs as the
 # unprivileged studio account. Ultralytics resolves its settings directory

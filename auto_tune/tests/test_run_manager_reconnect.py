@@ -29,6 +29,8 @@ from auto_tune.modules.run_state.service import (
     new_run_state,
     read_run_state,
     update_run_state,
+    with_terminal,
+    write_run_state,
 )
 
 
@@ -1014,6 +1016,64 @@ def test_tuning_controller_retained_after_completion(tmp_path):
     assert replay_events[-1]["status"] in ("completed", "failed", "cancelled")
 
 
+def test_tuning_controller_persists_completed_public_result(tmp_path):
+    """The controller's terminal state is the durable result source: a browser
+    that connects after the controller is gone must still get the best card."""
+    result = {
+        "best_iteration": 2,
+        "best_train_name": "autotune_abc_iter02",
+        "best_metrics": {"mAP50": 0.62, "mAP50_95": 0.41},
+        "best_score": 0.55,
+        "eval_mode": "quick",
+        "final_summary_status": "generated",
+        "llm_summary_status": "ok",
+        "summary_persistence_status": "generated",
+        "reference_dataset": {"reference_run": "train38"},
+        # Internal details must never be persisted to the public state.
+        "audit_path": "log/tuning_audit_123.json",
+        "session_id": "123",
+    }
+    controller, _broker, _manager = _make_tuning_controller(tmp_path, result=result)
+    controller._run()
+
+    state = read_run_state(controller.state_file, run_kind="tuning")
+    assert state is not None
+    assert state.status == "completed"
+    assert state.result == {
+        "best_iteration": 2,
+        "best_train_name": "autotune_abc_iter02",
+        "best_metrics": {"mAP50": 0.62, "mAP50_95": 0.41},
+        "best_score": 0.55,
+        "eval_mode": "quick",
+        "final_summary_status": "generated",
+        "llm_summary_status": "ok",
+        "summary_persistence_status": "generated",
+        "reference_dataset": {"reference_run": "train38"},
+        # Old results without ratio/conditions stay null (never guessed).
+        "train_ratio_percent": None,
+        "train_subset": None,
+        "training_conditions": None,
+    }
+
+
+def test_tuning_controller_failed_run_persists_no_result(tmp_path):
+    """A failed task must never expose an earlier/subordinate result card."""
+    controller, _broker, _manager = _make_tuning_controller(
+        tmp_path,
+        result={
+            "error": "训练失败",
+            "best_iteration": 1,
+            "best_train_name": "train_stale",
+        },
+    )
+    controller._run()
+
+    state = read_run_state(controller.state_file, run_kind="tuning")
+    assert state is not None
+    assert state.status == "failed"
+    assert state.result is None
+
+
 # ── Retention is bounded: count + TTL ──
 
 
@@ -1238,6 +1298,66 @@ def test_http_reconnect_replays_real_events_after_completion(tmp_path, monkeypat
         seqs2 = [e["event_seq"] for e in stamped2]
         assert seqs2 == [last_seq - 1, last_seq], seqs2
         assert max(seqs2) == last_seq  # no synthetic last_seq + 1
+    finally:
+        app_mod._running_training.clear()
+
+
+def test_run_stream_fallback_returns_persisted_result(tmp_path, monkeypatch):
+    """After restart/eviction the synthetic terminal still carries the persisted
+    public result, bound to this run, so recovery can render the real best card."""
+    from fastapi.testclient import TestClient
+    from auto_tune.ui import app as app_mod
+
+    log_dir = _redirect_log(monkeypatch, tmp_path)
+    state_file = log_dir / "tuning_running.json"
+    state = new_run_state("tuning")
+    result = {
+        "best_iteration": 3, "best_train_name": "autotune_xyz_iter03",
+        "best_metrics": {"mAP50": 0.7}, "eval_mode": "quick",
+    }
+    state = with_terminal(
+        state, status="completed", event_type="tuning_terminal",
+        message="调优完成", seq=4, result=result,
+    )
+    write_run_state(state_file, state)
+
+    try:
+        client = TestClient(app_mod.app)
+        resp = client.get(f"/api/runs/{state.run_id}/stream")
+        assert resp.status_code == 200
+        events = _sse_events(resp.text)
+        terminal = events[-1]
+        assert terminal["run_id"] == state.run_id
+        assert terminal["status"] == "completed"
+        assert terminal["result"] == result
+        assert terminal["replay_truncated"] is True
+    finally:
+        app_mod._running_training.clear()
+
+
+def test_run_stream_fallback_omits_result_for_failed_state(tmp_path, monkeypatch):
+    """Even if a corrupt state carried a result, a failed terminal never exposes
+    it (a failed task must not display an earlier result)."""
+    from fastapi.testclient import TestClient
+    from auto_tune.ui import app as app_mod
+
+    log_dir = _redirect_log(monkeypatch, tmp_path)
+    state_file = log_dir / "tuning_running.json"
+    state = new_run_state("tuning")
+    state = with_terminal(
+        state, status="failed", event_type="tuning_terminal",
+        message="调优失败", seq=4,
+        result={"best_iteration": 1, "best_train_name": "train_stale"},
+    )
+    write_run_state(state_file, state)
+
+    try:
+        client = TestClient(app_mod.app)
+        resp = client.get(f"/api/runs/{state.run_id}/stream")
+        events = _sse_events(resp.text)
+        terminal = events[-1]
+        assert terminal["status"] == "failed"
+        assert not terminal.get("result")
     finally:
         app_mod._running_training.clear()
 

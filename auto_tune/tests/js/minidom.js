@@ -211,6 +211,8 @@ class Element {
 
   querySelectorAll() { return []; }
   querySelector() { return null; }
+  focus() { this._focused = true; }
+  click() { this.dispatch('click', {}); }
 }
 
 function buildDom(html) {
@@ -252,6 +254,10 @@ function buildDom(html) {
       const om = /value="([^"]*)"/.exec(attrs);
       opt.value = om ? om[1] : '';
       if (/(?:^|\s)selected(?:\s|=|$)/.test(attrs)) opt.selected = true;
+      if (/(?:^|\s)disabled(?:\s|=|$)/.test(attrs)) opt.disabled = true;
+      for (const dm of attrs.matchAll(/\s(data-[a-z0-9-]+)="([^"]*)"/g)) {
+        opt.setAttribute(dm[1], dm[2]);
+      }
       const tm = /<option[^>]*>([^<]*)/.exec(html.slice(match.index, match.index + 400));
       opt.textContent = tm ? tm[1] : '';
       lastSelect.appendChild(opt);
@@ -313,6 +319,7 @@ function buildDom(html) {
     _registry: registry,
     _all: all,
     _domReady: [],
+    _listeners: {},
     getElementById(id) { return Object.prototype.hasOwnProperty.call(registry, id) ? registry[id] : null; },
     createElement(tag) { const el = new Element(tag); all.push(el); return el; },
     createDocumentFragment() { return new Element('#fragment'); },
@@ -327,11 +334,17 @@ function buildDom(html) {
     },
     addEventListener(type, fn) {
       if (type === 'DOMContentLoaded') document._domReady.push(fn);
+      else (document._listeners[type] = document._listeners[type] || []).push(fn);
+    },
+    dispatch(type, event) {
+      for (const fn of document._listeners[type] || []) fn(event || {});
     },
     fireDomReady() {
       for (const fn of document._domReady) fn();
     },
   };
+  document.body = all.find((el) => el.tagName === 'BODY') || null;
+  document.documentElement = all.find((el) => el.tagName === 'HTML') || null;
   return { document, registry, all, inOrder };
 }
 
@@ -371,6 +384,7 @@ function createHarness(options) {
   const storage = {};
   const timers = [];
   const listeners = {};
+  const clipboardWrites = [];
   let timerSeq = 0;
 
   const sandbox = {
@@ -405,6 +419,7 @@ function createHarness(options) {
     },
     clearTimeout(token) { const i = timers.indexOf(token); if (i >= 0) timers.splice(i, 1); },
     AbortController,
+    URLSearchParams,
     TextDecoder,
     TextEncoder,
     alert(msg) { alerts.push(String(msg)); },
@@ -418,6 +433,14 @@ function createHarness(options) {
       getItem(k) { return Object.prototype.hasOwnProperty.call(storage, k) ? storage[k] : null; },
       setItem(k, v) { storage[k] = String(v); },
       removeItem(k) { delete storage[k]; },
+    },
+    navigator: {
+      clipboard: {
+        writeText(text) {
+          clipboardWrites.push(String(text));
+          return Promise.resolve();
+        },
+      },
     },
     console,
     Promise,
@@ -542,9 +565,19 @@ function createHarness(options) {
     requestLog,
     downloads,
     alerts,
+    clipboardWrites,
     timers,
     state: sandbox._hpoState,
-    fireDomReady() { document.fireDomReady(); },
+    fireDomReady() {
+      document.fireDomReady();
+      // Scenarios represent an operator who reviewed and confirmed the
+      // inherited formal-training conditions. The explicit gate test unchecks
+      // this afterwards.
+      const formalConfirm = document.getElementById('hpoFormalConfirm');
+      if (formalConfirm) formalConfirm.checked = true;
+      const llmConfirm = document.getElementById('llmConditionConfirm');
+      if (llmConfirm) llmConfirm.checked = true;
+    },
 
     /** Inspect the first queued request matching `pattern` (url + parsed body). */
     queued(pattern) {
@@ -578,6 +611,23 @@ function createHarness(options) {
       return api.drain();
     },
 
+    /** Resolve a request whose body cannot be parsed as JSON. */
+    respondInvalidJson(pattern, status) {
+      const matcher = typeof pattern === 'function' ? pattern : (url) => url.indexOf(pattern) >= 0;
+      const i = fetchQueue.findIndex((e) => matcher(e.url));
+      if (i < 0) {
+        throw new Error('no queued request matching ' + String(pattern) +
+          '; pending=' + JSON.stringify(fetchQueue.map((e) => e.url)));
+      }
+      const entry = fetchQueue.splice(i, 1)[0];
+      entry.resolve({
+        ok: (status || 200) >= 200 && (status || 200) < 300,
+        status: status || 200,
+        json: () => Promise.reject(new SyntaxError('invalid json')),
+      });
+      return api.drain();
+    },
+
     /**
      * Answer every pending request via `handler(url) -> {status, body}` until
      * the front-end stops issuing requests (i.e. the page is quiescent).
@@ -602,7 +652,7 @@ function createHarness(options) {
      * Resolve the first queued request matching `pattern` with a fake SSE body.
      * `chunks` are strings (encoded) or Uint8Arrays, fed one per `reader.read()`.
      */
-    respondStream(pattern, chunks) {
+    respondStream(pattern, chunks, opts) {
       const matcher = typeof pattern === 'function' ? pattern : (url) => url.indexOf(pattern) >= 0;
       const i = fetchQueue.findIndex((e) => matcher(e.url));
       if (i < 0) {
@@ -619,6 +669,12 @@ function createHarness(options) {
             done: false,
             value: typeof chunk === 'string' ? new TextEncoder().encode(chunk) : chunk,
           });
+        },
+        // A real browser's ``reader.cancel()`` returns a Promise that may reject;
+        // the front-end must swallow that rejection (no unhandled rejection).
+        cancel() {
+          if (opts && opts.cancelRejects) return Promise.reject(new TypeError('cancel failed'));
+          return Promise.resolve();
         },
       };
       entry.resolve({
@@ -677,6 +733,13 @@ function createHarness(options) {
           return api.drain();
         },
         end() { closed = true; deliver(); return api.drain(); },
+        // A transport failure, not a clean EOF: the pending reader rejects.
+        fail(message) {
+          closed = true;
+          const err = new TypeError(message || 'network error');
+          while (waiters.length) waiters.shift()(Promise.reject(err));
+          return api.drain();
+        },
       };
     },
 
@@ -833,14 +896,25 @@ function defaultsPayload() {
     // 安全投影：只给 model_id 与显示名，绝不给服务器路径
     model: { model_id: MODEL_ID_MANAGED, name: 'yolov8n.pt', source: 'project.model',
       available: true, reason_code: 'MODEL_BOUND' },
-    search: { sampler: 'tpe', budget: 10, epochs: 30, seed: 42, timeout_seconds: 3600,
-      evaluation_mode: 'comprehensive', batch: 16, imgsz: 640, device: '0' },
+    search: { sampler: 'tpe', budget: 5, epochs: 25, seed: 42, timeout_seconds: 3600,
+      train_ratio_percent: 50, evaluation_mode: 'comprehensive', batch: 16,
+      imgsz: 640, device: '0' },
     formal: { epochs: 100, batch: 16, imgsz: 640, device: '0' },
     // 已探测设备：GPU 编号列表 + 权威默认（GPU 可用时必须是 GPU，绝不静默回退 CPU）
     devices: { gpus: [0], default: '0' },
     device_notice: null,
     config_warnings: [],
   };
+}
+
+// 普通训练默认初始权重：与 HPO 一样只给安全 model_id + 显示名。
+function trainingDefaultsPayload(overrides) {
+  const base = {
+    model: { model_id: MODEL_ID_MANAGED, name: 'yolov8m.pt',
+             source: 'project.model', available: true,
+             reason_code: 'MODEL_BOUND' },
+  };
+  return Object.assign(base, overrides || {});
 }
 
 function statusPayload(studyId, overrides) {
@@ -1041,6 +1115,9 @@ function folderRuns() {
 }
 
 function defaultHandler(url) {
+  if (url.indexOf('/api/training/defaults') >= 0) {
+    return { status: 200, body: trainingDefaultsPayload() };
+  }
   if (url.indexOf('/api/hpo/defaults') >= 0) return { status: 200, body: defaultsPayload() };
   if (url.indexOf('/api/hpo/snapshots') >= 0) {
     const snap = defaultsPayload().dataset.snapshot;
@@ -1072,6 +1149,10 @@ async function bootstrap(api) {
   api.setInput('tuningModeSelect', 'hpo');
   api.fireDomReady();
   await api.settle(defaultHandler);
+  // A real operator confirms the formal-training conditions; scenarios that
+  // exercise the submission do the same unless they test the gate itself.
+  const confirm = api.$('hpoFormalConfirm');
+  if (confirm) confirm.checked = true;
 }
 
 function collectButtons(node) {
@@ -1097,6 +1178,8 @@ async function selectStudyWithRuns(api, overrides, runs, warnings) {
     warnings: warnings || [], runs: runs,
   });
   await api.settle(defaultHandler);
+  const confirm = api.$('hpoFormalConfirm');
+  if (confirm) confirm.checked = true;
 }
 
 // ── training monitor helpers (page mode) ───────────────────────────
@@ -1137,6 +1220,61 @@ function readMonitorCards(api) {
   };
 }
 
+/**
+ * 同条件验证场景的公共布景：进入 HPO，选中一个研究，其正式训练 A 已完成并
+ * 已把 A 的指标/日志投影到公共监控（这正是“旧身份”的来源）。返回该研究的
+ * 正式运行投影与响应处理器，供后续点击验证时复用。
+ */
+async function setupHpoWithCompletedFormal(api, opts) {
+  const handler = (url) => pageHandler(url);
+  api.setInput('tuningModeSelect', 'hpo');
+  api.fireDomReady();
+  await api.settle(handler);
+  const formal = {
+    train_name: opts.trainName, runtime_run_id: opts.runId,
+    runtime_identity_missing: false, history_run_id: 'manual:' + opts.trainName,
+    experiment_run_id: opts.runId, experiment_identity_reason: null,
+    status: 'completed', result_available: true, metrics: opts.metrics,
+    epochs: { configured: 10, completed: 10, best: 10 },
+    best_pt_available: true, source_trial_number: 1,
+    training_config: { epochs: 10, batch: 2, imgsz: 96, device: '0' },
+  };
+  api.window.hpoSelectStudy(opts.studyId);
+  await api.drain();
+  await api.respond('/studies/' + opts.studyId, 200, statusPayload(opts.studyId, {
+    execution_status: 'COMPLETED', success_count: 1, has_success: true,
+    approved_for_formal_training: true, best: bestPayload(opts.studyId),
+  }));
+  await api.drain();
+  await api.respond('/formal-runs', 200, {
+    study_id: opts.studyId, count: 1, truncated: false, warnings: [], runs: [formal],
+  });
+  await api.drain();
+  await api.respondStream('/api/runs/', [
+    sse({ event: 'training_log', run_id: opts.runId, event_seq: 1,
+          message: opts.trainName + ' epoch 10/10' }),
+    sse({ status: 'completed', run_id: opts.runId, event_seq: 2,
+          result: finalizedResult(opts.trainName, 10, opts.metrics) }),
+  ]);
+  await api.settle(handler);
+  await api.flushTimeouts();
+  return { handler, formal };
+}
+
+/** 公共监控当前可见事实的快照（身份 + 四卡 + 徽章 + 停止按钮 + 两套日志）。 */
+function readVerificationFacts(api) {
+  return {
+    monitorRunId: api.state.monitorRunId,
+    verificationRunId: api.state.verificationRunId,
+    cards: readMonitorCards(api),
+    badge: { text: api.text('statusBadge'), cls: api.$('statusBadge').className },
+    stopDisplay: api.$('stopTrainingBtn').style.display,
+    note: api.text('runStateNote'),
+    log: api.text('monitorLog'),
+    fullLog: api.text('monitorFullLog'),
+  };
+}
+
 /** Startup endpoints of the rendered page (never a live stream by default). */
 function pageHandler(url) {
   if (url.indexOf('/api/training/running') >= 0) {
@@ -1144,6 +1282,167 @@ function pageHandler(url) {
   }
   if (url.indexOf('/api/tuning/status') >= 0) return { status: 200, body: {} };
   return defaultHandler(url);
+}
+
+/**
+ * A stale stream-loss status query from run A answers only *after* run B was
+ * accepted and completed. The late failure must not touch B's terminal state.
+ */
+async function staleLossQuery(api, failLateStatus) {
+  const runA = 'tuning:19191919-2020-4020-8020-202020202020';
+  const runB = 'tuning:21212121-2222-4222-8222-222222222222';
+  api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+  api.fireDomReady();
+  await api.settle(pageHandler);
+  api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+  await api.drain();
+  const holdA = api.respondStreamHold('/tuning/start');
+  await api.drain();
+  await holdA.push(sse({ status: 'running', run_id: runA, event_seq: 1, message: '任务 A' }));
+  await api.flushTimeouts();
+  // A's stream ends without a terminal -> one status query is left pending.
+  await holdA.end();
+  await api.drain();
+  // Run B is accepted and completes while A's query is still in flight.
+  api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+  await api.drain();
+  const holdB = api.respondStreamHold('/tuning/start');
+  await api.drain();
+  await holdB.push(sse({ status: 'running', run_id: runB, event_seq: 1, message: '任务 B' }));
+  await holdB.push(sse({ status: 'completed', run_id: runB, event_seq: 2,
+                         message: '调优完成',
+                         result: { best_iteration: 1, best_train_name: 'train_B',
+                                   best_metrics: { mAP50: 0.9 }, eval_mode: 'quick' } }));
+  await api.flushTimeouts();
+  const beforeLate = {
+    statusText: api.text('tuningStatus'),
+    startVisible: api.visible('startTuningBtn'),
+    stopVisible: api.visible('stopTuningBtn'),
+    bestVisible: api.visible('bestResult'),
+  };
+  await failLateStatus();
+  await api.drain();
+  await api.settle(pageHandler);
+  return {
+    beforeLate: beforeLate,
+    statusText: api.text('tuningStatus'),
+    startVisible: api.visible('startTuningBtn'),
+    stopVisible: api.visible('stopTuningBtn'),
+    bestVisible: api.visible('bestResult'),
+    saveTarget: api.$('saveReportBtn').dataset.trainName || null,
+    noteText: api.text('tuningRecoveryNote'),
+    startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+  };
+}
+
+/**
+ * Answer one study's authority round (status + formal-runs) without touching any
+ * other pending request. The held ``/api/training/start`` stream must stay
+ * pending here: a generic ``settle()`` would resolve it with an empty response
+ * and hide the very race this fixture is meant to reproduce.
+ */
+async function answerStudyRound(api, studyId, status, runs) {
+  await api.drain();
+  if (api.pending().some((u) => u.indexOf('/studies/' + studyId) >= 0)) {
+    await api.respond('/studies/' + studyId, 200, status);
+  }
+  await api.drain();
+  if (api.pending().some((u) => u.indexOf('/formal-runs') >= 0)) {
+    await api.respond('/formal-runs', 200, {
+      study_id: studyId, count: runs.length, truncated: false,
+      warnings: [], runs: runs,
+    });
+  }
+  await api.drain();
+}
+
+/**
+ * Start a same-condition verification on study A, let the start stream stay
+ * pending, move the user's focus elsewhere (switch study / round-trip / leave
+ * HPO / explicit formal view), then deliver the *old* start result. Nothing on
+ * a stale response may claim the monitor, write localStorage, or touch the
+ * hint/button of the new focus.
+ */
+async function lateVerificationScenario(api, opts) {
+  const RUN_LATE = 'manual:77777777-3333-4333-8333-333333333333';
+  const { formal } = await setupHpoWithCompletedFormal(api, {
+    studyId: ID_A, runId: RUN_A, trainName: 'train8',
+    metrics: { mAP50: 0.81, mAP50_95: 0.62, precision: 0.7, recall: 0.6 } });
+  const before = readVerificationFacts(api);
+  api.window.hpoStartVerification();
+  await api.drain();
+  var startQueued = api.pending().some(function (u) {
+    return u.indexOf('/api/training/start') >= 0;
+  });
+
+  if (opts.leave === 'switch') {
+    api.window.hpoSelectStudy(ID_B);
+    await answerStudyRound(api, ID_B, statusPayload(ID_B), []);
+  } else if (opts.leave === 'roundtrip') {
+    api.window.hpoSelectStudy(ID_B);
+    await answerStudyRound(api, ID_B, statusPayload(ID_B), []);
+    api.window.hpoSelectStudy(ID_A);
+    await answerStudyRound(api, ID_A, statusPayload(ID_A, {
+      execution_status: 'COMPLETED', success_count: 1, has_success: true,
+      approved_for_formal_training: true, best: bestPayload(ID_A) }), [formal]);
+  } else if (opts.leave === 'mode') {
+    api.window.onTuningModeChange('full');
+    await api.drain();
+  } else if (opts.leave === 'formal_view') {
+    const box = api.$('hpoFormalRunsList');
+    const view = collectButtons(box).filter((b) =>
+      b.textContent === '监控已结束' || b.textContent === '查看监控')[0];
+    if (view) view.dispatch('click');
+    await api.drain();
+    if (api.pending().some((u) => u.indexOf('/api/runs/') >= 0)) {
+      await api.respondStream('/api/runs/', [
+        sse({ event: 'training_log', run_id: RUN_A, event_seq: 1,
+              message: 'A explicit view epoch 10/10' })]);
+    }
+    await api.drain();
+  }
+
+  // The state the new focus legitimately owns: none of these may change.
+  const hintBeforeLate = api.text('hpoVerifyHint');
+  const verifyDisabledBeforeLate = api.$('hpoVerifyBtn').disabled;
+  const storedBeforeLate = api.window.localStorage.getItem('autoTune.hpo.verificationRun');
+
+  if (opts.result === 'success') {
+    await api.respondStream('/api/training/start', [
+      sse({ status: 'running', run_id: RUN_LATE, event_seq: 1, message: '迟到 A 启动' })]);
+  } else if (opts.result === 'http_error') {
+    await api.respond('/api/training/start', 500, { error: 'server error' });
+  } else if (opts.result === 'network_error') {
+    await api.reject('/api/training/start');
+  } else if (opts.result === 'eof') {
+    await api.respondStream('/api/training/start', []);
+  } else if (opts.result === 'invalid_json') {
+    await api.respondStream('/api/training/start', ['data: {not json\n\n']);
+  }
+  await api.drain();
+  await api.flushTimeouts();
+
+  const facts = readVerificationFacts(api);
+  return {
+    startQueued,
+    leave: opts.leave,
+    result: opts.result,
+    before: before,
+    hintBeforeLate: hintBeforeLate,
+    verifyDisabledBeforeLate: verifyDisabledBeforeLate,
+    storedBeforeLate: storedBeforeLate,
+    studyId: api.state.studyId,
+    verificationStudyId: api.state.verificationStudyId,
+    verificationRunId: api.state.verificationRunId,
+    monitorRunId: api.state.monitorRunId,
+    hint: api.text('hpoVerifyHint'),
+    verifyDisabled: api.$('hpoVerifyBtn').disabled,
+    stored: api.window.localStorage.getItem('autoTune.hpo.verificationRun'),
+    expectedLateRun: RUN_LATE,
+    lateRunStreamRequested: api.requestLog.map((u) => decodeURIComponent(u))
+      .some((u) => u.indexOf('/api/runs/') >= 0 && u.indexOf(RUN_LATE) >= 0),
+    facts: facts,
+  };
 }
 
 const SCENARIOS = {
@@ -1338,6 +1637,477 @@ const SCENARIOS = {
         }
         return false;
       })(),
+    };
+  },
+
+  /* 正式训练就地停止：只携带该 run 的 runtime 身份，请求中防重，终态确认才显示已取消。 */
+  async formal_stop_run_bound(api) {
+    await bootstrap(api);
+    const RUN = 'manual:aaaaaaaa-1111-4111-8111-111111111111';
+    const activeRun = {
+      train_name: 'train2', runtime_run_id: RUN, runtime_identity_missing: false,
+      history_run_id: 'manual:train2', experiment_run_id: RUN,
+      experiment_identity_reason: null, status: 'running',
+      result_available: false, source_readable: true, metrics: {},
+      best_pt_available: false, source_trial_number: 1,
+      training_config: { epochs: 2, batch: 1, imgsz: 96, device: '0' },
+    };
+    await selectStudyWithRuns(api, {
+      execution_status: 'RUNNING', success_count: 0, has_success: false,
+      approved_for_formal_training: false, best: null,
+    }, [activeRun], []);
+    const buttons = () => collectButtons(api.$('hpoFormalRunsList'));
+    const stop = () => buttons().find((b) => b.textContent === '停止训练');
+    const initialStop = !!stop();
+    stop().dispatch('click');
+    await api.drain();
+    if (api.pending().some((u) => u.indexOf('/formal-runs') >= 0)) {
+      await api.respond('/formal-runs', 200, {
+        study_id: ID_A, count: 1, truncated: false, warnings: [], runs: [activeRun],
+      });
+      await api.drain();
+    }
+    const request = api.queued('/api/training/stop');
+    const pendingLabels = buttons().map((b) => b.textContent);
+    const pendingBtn = buttons().find((b) => b.textContent.indexOf('正在停止') >= 0);
+    if (pendingBtn) pendingBtn.dispatch('click');   // 请求中重复点击
+    await api.drain();
+    const requestsWhilePending = api.requestLog.filter(
+      (u) => u.indexOf('/api/training/stop') >= 0).length;
+    await api.respond('/api/training/stop', 200, {
+      status: 'stopped', running: false, run_id: RUN, status_message: 'cancelled',
+    });
+    await api.drain();
+    if (api.pending().some((u) => u.indexOf('/formal-runs') >= 0)) {
+      const done = Object.assign({}, activeRun, { status: 'cancelled' });
+      await api.respond('/formal-runs', 200, {
+        study_id: ID_A, count: 1, truncated: false, warnings: [], runs: [done],
+      });
+    }
+    await api.settle(defaultHandler);
+    return {
+      initialStop: initialStop,
+      stopRunId: request && request.body && request.body.run_id,
+      expectedRunId: RUN,
+      pendingLabels: pendingLabels,
+      requestsWhilePending: requestsWhilePending,
+      text: api.$('hpoFormalRunsList').textContent,
+      stopAfterTerminal: !!stop(),
+    };
+  },
+
+  /* 停止失败：保留停止/刷新入口并显示稳定原因，不伪装成已取消。 */
+  async formal_stop_failure_keeps_retry(api) {
+    await bootstrap(api);
+    const RUN = 'manual:bbbbbbbb-2222-4222-8222-222222222222';
+    const activeRun = {
+      train_name: 'train2', runtime_run_id: RUN, runtime_identity_missing: false,
+      history_run_id: 'manual:train2', experiment_run_id: RUN,
+      experiment_identity_reason: null, status: 'running',
+      result_available: false, source_readable: true, metrics: {},
+      best_pt_available: false, source_trial_number: 1,
+      training_config: { epochs: 2, batch: 1, imgsz: 96, device: '0' },
+    };
+    await selectStudyWithRuns(api, {
+      execution_status: 'RUNNING', success_count: 0, has_success: false,
+      approved_for_formal_training: false, best: null,
+    }, [activeRun], []);
+    const buttons = () => collectButtons(api.$('hpoFormalRunsList'));
+    const stop = () => buttons().find((b) => b.textContent === '停止训练');
+    stop().dispatch('click');
+    await api.drain();
+    if (api.pending().some((u) => u.indexOf('/formal-runs') >= 0)) {
+      await api.respond('/formal-runs', 200, {
+        study_id: ID_A, count: 1, truncated: false, warnings: [], runs: [activeRun],
+      });
+      await api.drain();
+    }
+    await api.respond('/api/training/stop', 409, {
+      error_code: 'RUN_ID_MISMATCH', error: '该运行已不是当前训练，未执行停止',
+    });
+    await api.drain();
+    if (api.pending().some((u) => u.indexOf('/formal-runs') >= 0)) {
+      await api.respond('/formal-runs', 200, {
+        study_id: ID_A, count: 1, truncated: false, warnings: [], runs: [activeRun],
+      });
+    }
+    await api.settle(defaultHandler);
+    return {
+      text: api.$('hpoFormalRunsList').textContent,
+      stopVisible: !!stop(),
+      refreshVisible: !!buttons().find((b) => b.textContent === '刷新'),
+    };
+  },
+
+  /* 同条件验证必须按本次真实 runtime 身份接管监控：旧正式 run A 已完成时，
+     点击验证后监控改跟 B（清空旧指标/日志/报告），A 的后台轮询迟到也不能抢占；
+     B 的终态只投影它自己的日志与指标。 */
+  async verification_takeover(api) {
+    const RUN_A = 'manual:aaaaaaaa-1111-4111-8111-111111111111';
+    const RUN_B = 'manual:bbbbbbbb-2222-4222-8222-222222222222';
+    const METRICS_A = { mAP50: 0.81, mAP50_95: 0.62, precision: 0.7, recall: 0.6 };
+    const METRICS_B = { mAP50: 0.55, mAP50_95: 0.4, precision: 0.6, recall: 0.5 };
+    const { handler, formal } = await setupHpoWithCompletedFormal(api, {
+      studyId: ID_A, runId: RUN_A, trainName: 'train8', metrics: METRICS_A });
+    const before = readVerificationFacts(api);
+
+    api.window.hpoStartVerification();
+    await api.drain();
+    const startQueued = api.pending().some((u) => u.indexOf('/api/training/start') >= 0);
+    await api.respondStream('/api/training/start', [
+      sse({ status: 'running', run_id: RUN_B, event_seq: 1, message: '启动训练: train9' }),
+    ]);
+    await api.drain();
+    const bStream = api.respondStreamHold('/api/runs/');
+    await api.drain();
+    await bStream.push(sse({ event: 'training_log', run_id: RUN_B, event_seq: 1,
+                             message: 'B epoch 1/10' }));
+    await api.flushTimeouts();
+    const afterClaim = readVerificationFacts(api);
+
+    // 旧正式 A 的轮询迟到：再次返回 A 的权威投影，绝不能把监控抢回 A。
+    api.window.hpoRefreshRound(api.state.studyId, true);
+    await api.drain();
+    await api.settle((url) => (url.indexOf('/formal-runs') >= 0)
+      ? { status: 200, body: { study_id: ID_A, count: 1, truncated: false,
+                               warnings: [], runs: [formal] } }
+      : handler(url));
+    await api.flushTimeouts();
+    const afterLateA = readVerificationFacts(api);
+
+    // B 的终态只属于 B。
+    await bStream.push(sse({ event: 'training_log', run_id: RUN_B, event_seq: 2,
+                             message: 'B epoch 10/10' }));
+    await bStream.push(sse({ status: 'completed', run_id: RUN_B, event_seq: 3,
+                             result: finalizedResult('train9', 10, METRICS_B) }));
+    await api.settle(handler);
+    await api.flushTimeouts();
+    const bTerminal = readVerificationFacts(api);
+
+    return {
+      startQueued,
+      before,
+      afterClaim,
+      afterLateA,
+      bTerminal,
+      log: api.text('monitorLog'),
+      runBStreamRequested: api.requestLog.some((u) =>
+        u.indexOf('/api/runs/') >= 0 && decodeURIComponent(u).indexOf(RUN_B) >= 0),
+      // 仅初始绑定 A 时订阅一次；验证运行期间即使 A 的轮询迟到，也不得再订阅 A。
+      runAStreamRequests: api.requestLog
+        .map((u) => decodeURIComponent(u))
+        .filter((u) => u.indexOf('/api/runs/') >= 0 && u.indexOf(RUN_A) >= 0).length,
+    };
+  },
+
+  /* 同条件验证被取消：监控只显示 B 自己的“已取消”，停止按钮隐藏，不残留 A。 */
+  async verification_cancel(api) {
+    const RUN_A = 'manual:cccccccc-1111-4111-8111-111111111111';
+    const RUN_B = 'manual:dddddddd-2222-4222-8222-222222222222';
+    const { handler } = await setupHpoWithCompletedFormal(api, {
+      studyId: ID_A, runId: RUN_A, trainName: 'train8',
+      metrics: { mAP50: 0.81, mAP50_95: 0.62, precision: 0.7, recall: 0.6 } });
+    api.window.hpoStartVerification();
+    await api.drain();
+    await api.respondStream('/api/training/start', [
+      sse({ status: 'running', run_id: RUN_B, event_seq: 1, message: '启动训练: train9' }),
+    ]);
+    await api.drain();
+    const bStream = api.respondStreamHold('/api/runs/');
+    await api.drain();
+    await bStream.push(sse({ event: 'training_log', run_id: RUN_B, event_seq: 1,
+                             message: 'B epoch 1/10' }));
+    await bStream.push(sse({ status: 'cancelled', run_id: RUN_B, event_seq: 2,
+                             message: '训练已取消' }));
+    await api.settle(handler);
+    await api.flushTimeouts();
+    return { facts: readVerificationFacts(api), log: api.text('monitorLog') };
+  },
+
+  /* 验证启动请求网络失败：不接管监控、不伪造成功；保留原 A 并恢复按钮。 */
+  async verification_start_failure(api) {
+    const RUN_A = 'manual:eeeeeeee-1111-4111-8111-111111111111';
+    await setupHpoWithCompletedFormal(api, {
+      studyId: ID_A, runId: RUN_A, trainName: 'train8',
+      metrics: { mAP50: 0.81, mAP50_95: 0.62, precision: 0.7, recall: 0.6 } });
+    const before = readVerificationFacts(api);
+    api.window.hpoStartVerification();
+    await api.drain();
+    await api.reject('/api/training/start');
+    await api.drain();
+    return {
+      before,
+      after: readVerificationFacts(api),
+      hint: api.text('hpoVerifyHint'),
+      verifyDisabled: api.$('hpoVerifyBtn').disabled,
+      stateRunId: api.state.verificationRunId,
+    };
+  },
+
+  /* 刷新后重连：验证运行 B 的身份已持久化，首屏只恢复 B 的监控，
+     研究关联的旧正式 A 不得在首轮刷新时抢占。 */
+  async verification_refresh_reconnect(api) {
+    const RUN_A = 'manual:ffffffff-1111-4111-8111-111111111111';
+    const RUN_B = 'manual:99999999-2222-4222-8222-222222222222';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'hpo');
+    api.window.localStorage.setItem('hpo.selectedStudy', ID_A);
+    api.window.localStorage.setItem('autoTune.hpo.verificationRun', JSON.stringify(
+      { study_id: ID_A, run_id: RUN_B }));
+    const handler = (url) => pageHandler(url);
+    api.fireDomReady();
+    await api.drain();
+    // restoreSelection 的刷新轮：状态 + 当前研究。
+    if (api.pending().some((u) => u.indexOf('/studies/' + ID_A) >= 0)) {
+      await api.respond('/studies/' + ID_A, 200, statusPayload(ID_A, {
+        execution_status: 'COMPLETED', success_count: 1, has_success: true,
+        approved_for_formal_training: true, best: bestPayload(ID_A),
+      }));
+    }
+    await api.drain();
+    // 研究关联的旧正式 A 已完成。
+    if (api.pending().some((u) => u.indexOf('/formal-runs') >= 0)) {
+      await api.respond('/formal-runs', 200, {
+        study_id: ID_A, count: 1, truncated: false, warnings: [],
+        runs: [{ train_name: 'train8', runtime_run_id: RUN_A,
+          runtime_identity_missing: false, history_run_id: 'manual:train8',
+          experiment_run_id: RUN_A, experiment_identity_reason: null,
+          status: 'completed', result_available: true,
+          metrics: { mAP50: 0.81, mAP50_95: 0.62, precision: 0.7, recall: 0.6 },
+          best_pt_available: true, source_trial_number: 1,
+          training_config: { epochs: 10, batch: 2, imgsz: 96, device: '0' } }],
+      });
+    }
+    await api.drain();
+    // 首屏恢复的订阅目标是 B，而不是 A。
+    const bStream = api.respondStreamHold('/api/runs/');
+    await api.drain();
+    await bStream.push(sse({ event: 'training_log', run_id: RUN_B, event_seq: 1,
+                             message: '恢复连接 B epoch 3/10' }));
+    await api.settle(handler);
+    await api.flushTimeouts();
+    return {
+      facts: readVerificationFacts(api),
+      log: api.text('monitorLog'),
+      requestedRuns: api.requestLog.map((u) => decodeURIComponent(u))
+        .filter((u) => u.indexOf('/api/runs/') >= 0),
+      runARequested: api.requestLog.map((u) => decodeURIComponent(u))
+        .some((u) => u.indexOf('/api/runs/') >= 0 && u.indexOf(RUN_A) >= 0),
+    };
+  },
+
+  /* 共享监控的“停止”只针对当前验证运行 B：请求携带 B 的 runtime 身份；停止
+     失败时保留按钮并说明稳定原因，绝不通过关闭流或隐藏按钮冒充已停止。 */
+  async verification_stop_targets_run(api) {
+    const RUN_A = 'manual:12121212-1111-4111-8111-111111111111';
+    const RUN_B = 'manual:34343434-2222-4222-8222-222222222222';
+    await setupHpoWithCompletedFormal(api, {
+      studyId: ID_A, runId: RUN_A, trainName: 'train8',
+      metrics: { mAP50: 0.81, mAP50_95: 0.62, precision: 0.7, recall: 0.6 } });
+    api.window.hpoStartVerification();
+    await api.drain();
+    await api.respondStream('/api/training/start', [
+      sse({ status: 'running', run_id: RUN_B, event_seq: 1, message: '启动训练: train9' }),
+    ]);
+    await api.drain();
+    const bStream = api.respondStreamHold('/api/runs/');
+    await api.drain();
+    await bStream.push(sse({ event: 'training_log', run_id: RUN_B, event_seq: 1,
+                             message: 'B epoch 1/10' }));
+    await api.flushTimeouts();
+    const stopVisibleBefore = api.$('stopTrainingBtn').style.display;
+
+    api.window.stopFirstTraining();
+    await api.drain();
+    const request = api.queued('/api/training/stop');
+    const requestedRunId = request && request.body ? request.body.run_id : null;
+    const visibleWhilePending = api.$('stopTrainingBtn').style.display;
+    const disabledWhilePending = api.$('stopTrainingBtn').disabled;
+
+    await api.respond('/api/training/stop', 409, {
+      error_code: 'RUN_ID_MISMATCH', error: '该运行已不是当前训练，未执行停止' });
+    await api.drain();
+    return {
+      stopVisibleBefore,
+      requestedRunId,
+      expectedRunId: RUN_B,
+      visibleWhilePending,
+      disabledWhilePending,
+      stopAfterFailure: api.$('stopTrainingBtn').style.display,
+      disabledAfterFailure: api.$('stopTrainingBtn').disabled,
+      note: api.text('runStateNote'),
+    };
+  },
+
+  /* 迟到的同条件验证启动成功（A→B）：切成 B 之后旧 A 的流才回传 runtime 身份，
+     绝不能再认领监控、写 localStorage 或改写 B 的提示/按钮。 */
+  async verification_late_success_study_switch(api) {
+    return lateVerificationScenario(api, { leave: 'switch', result: 'success' });
+  },
+
+  /* 迟到 HTTP 失败：同一切换规则，旧失败不得改写新研究的提示或重新启用按钮。 */
+  async verification_late_http_error_study_switch(api) {
+    return lateVerificationScenario(api, { leave: 'switch', result: 'http_error' });
+  },
+
+  /* 迟到网络失败：捕获分支同样只在仍属于当前关注对象时才改 UI。 */
+  async verification_late_network_error_study_switch(api) {
+    return lateVerificationScenario(api, { leave: 'switch', result: 'network_error' });
+  },
+
+  /* 迟到 EOF（未取得身份）：旧的“事件流已结束”提示不得写进新研究。 */
+  async verification_late_eof_study_switch(api) {
+    return lateVerificationScenario(api, { leave: 'switch', result: 'eof' });
+  },
+
+  /* 迟到无效 JSON：解析失败静默继续，EOF 分支仍受同一归属约束。 */
+  async verification_late_invalid_json_study_switch(api) {
+    return lateVerificationScenario(api, { leave: 'switch', result: 'invalid_json' });
+  },
+
+  /* A→B→A：仅比较 study 字符串不足以判定归属，旧请求必须被判为过期。 */
+  async verification_late_after_roundtrip(api) {
+    return lateVerificationScenario(api, { leave: 'roundtrip', result: 'success' });
+  },
+
+  /* 离开 HPO：验证归属被释放，旧启动流不得把监控抢回到 HPO。 */
+  async verification_late_after_mode_leave(api) {
+    return lateVerificationScenario(api, { leave: 'mode', result: 'success' });
+  },
+
+  /* 显式查看正式 run：焦点转移后，旧验证启动流不得重新抢占监控。 */
+  async verification_late_after_formal_view(api) {
+    return lateVerificationScenario(api, { leave: 'formal_view', result: 'success' });
+  },
+
+  /* 新验证请求替换旧请求：旧流先回传身份也不得认领，新流按自己的身份绑定。 */
+  async verification_new_request_replaces_old(api) {
+    const RUN_OLD = 'manual:66666666-1111-4111-8111-111111111111';
+    const RUN_NEW = 'manual:88888888-2222-4222-8222-222222222222';
+    await setupHpoWithCompletedFormal(api, {
+      studyId: ID_A, runId: RUN_A, trainName: 'train8',
+      metrics: { mAP50: 0.81, mAP50_95: 0.62, precision: 0.7, recall: 0.6 } });
+    api.window.hpoStartVerification();
+    await api.drain();
+    api.window.hpoStartVerification();
+    await api.drain();
+    const startRequests = api.pending().filter((u) => u.indexOf('/api/training/start') >= 0).length;
+
+    // 旧请求先回传合法 runtime 身份：已被新请求顶替，必须丢弃。
+    await api.respondStream('/api/training/start', [
+      sse({ status: 'running', run_id: RUN_OLD, event_seq: 1, message: '旧请求启动' })]);
+    await api.drain();
+    const afterOld = {
+      verificationRunId: api.state.verificationRunId,
+      verificationStudyId: api.state.verificationStudyId,
+      monitorRunId: api.state.monitorRunId,
+      stored: api.window.localStorage.getItem('autoTune.hpo.verificationRun'),
+    };
+
+    // 新请求回传它自己的身份：正常认领。
+    await api.respondStream('/api/training/start', [
+      sse({ status: 'running', run_id: RUN_NEW, event_seq: 1, message: '新请求启动' })]);
+    await api.drain();
+    const stream = api.respondStreamHold('/api/runs/');
+    await api.drain();
+
+    const decoded = api.requestLog.map((u) => decodeURIComponent(u));
+    return {
+      startRequests,
+      afterOld,
+      expectedOldRun: RUN_OLD,
+      expectedNewRun: RUN_NEW,
+      final: {
+        verificationRunId: api.state.verificationRunId,
+        verificationStudyId: api.state.verificationStudyId,
+        monitorRunId: api.state.monitorRunId,
+        stored: api.window.localStorage.getItem('autoTune.hpo.verificationRun'),
+      },
+      oldRunStreamRequested: decoded.some((u) =>
+        u.indexOf('/api/runs/') >= 0 && u.indexOf(RUN_OLD) >= 0),
+      newRunStreamRequested: decoded.some((u) =>
+        u.indexOf('/api/runs/') >= 0 && u.indexOf(RUN_NEW) >= 0),
+      streamHeld: !!stream,
+    };
+  },
+
+  /* reader.cancel() 在真实浏览器里返回 Promise 且可能被拒绝：认领后断开启动流
+     产生的拒绝必须被安全吞掉，不得成为未处理拒绝（进程级监听计数为 0）。 */
+  async verification_cancel_rejection_is_handled(api) {
+    const RUN_B = 'manual:55555555-2222-4222-8222-222222222222';
+    const unhandled = [];
+    const onUnhandled = (reason) => unhandled.push(String(reason));
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      await setupHpoWithCompletedFormal(api, {
+        studyId: ID_A, runId: RUN_A, trainName: 'train8',
+        metrics: { mAP50: 0.81, mAP50_95: 0.62, precision: 0.7, recall: 0.6 } });
+      api.window.hpoStartVerification();
+      await api.drain();
+      await api.respondStream('/api/training/start', [
+        sse({ status: 'running', run_id: RUN_B, event_seq: 1, message: '启动训练' })],
+        { cancelRejects: true });
+      await api.drain();
+      const claimed = {
+        verificationRunId: api.state.verificationRunId,
+        monitorRunId: api.state.monitorRunId,
+      };
+      const stream = api.respondStreamHold('/api/runs/');
+      await api.drain();
+      // Give Node a macrotask so an unhandled rejection would be surfaced.
+      await new Promise((resolve) => setImmediate(resolve));
+      return {
+        claimed: claimed,
+        expectedRun: RUN_B,
+        unhandledCount: unhandled.length,
+        streamHeld: !!stream,
+      };
+    } finally {
+      process.removeListener('unhandledRejection', onUnhandled);
+    }
+  },
+
+  async ratio_hpo_20(api) { return captureSubmittedRatio(api, 'hpo', 20); },
+  async ratio_hpo_37(api) { return captureSubmittedRatio(api, 'hpo', 37); },
+  async ratio_hpo_100(api) { return captureSubmittedRatio(api, 'hpo', 100); },
+  async ratio_llm_20(api) { return captureSubmittedRatio(api, 'llm', 20); },
+  async ratio_llm_37(api) { return captureSubmittedRatio(api, 'llm', 37); },
+  async ratio_llm_100(api) { return captureSubmittedRatio(api, 'llm', 100); },
+
+  /* HPO 与 LLM 的训练比例默认值互相独立：HPO 50%，LLM 100%。 */
+  async llm_ratio_independent(api) {
+    await bootstrap(api);
+    const read = () => ({
+      hpo: api.$('hpoTrainRatio') ? api.$('hpoTrainRatio').value : null,
+      llm: api.$('llmTrainRatio') ? api.$('llmTrainRatio').value : null,
+    });
+    const initial = read();
+    api.setInput('hpoTrainRatio', '80');
+    api.setInput('llmTrainRatio', '37');
+    api.setInput('tuningModeSelect', 'full');
+    api.window.onTuningModeChange('full');
+    await api.drain();
+    const afterLlm = read();
+    api.setInput('tuningModeSelect', 'hpo');
+    api.window.onTuningModeChange('hpo');
+    await api.drain();
+    const afterHpo = read();
+    return { initial: initial, afterLlm: afterLlm, afterHpo: afterHpo };
+  },
+
+  /* 正式训练提交前必须显式确认条件；未勾选不发起任何请求。 */
+  async formal_confirmation_required(api) {
+    await bootstrap(api);
+    await selectStudyWithRuns(api, {
+      execution_status: 'COMPLETED', success_count: 2, has_success: true,
+      approved_for_formal_training: true, best: bestPayload(ID_A),
+    }, []);
+    api.$('hpoFormalConfirm').checked = false;
+    api.window.hpoStartFormalTraining();
+    await api.drain();
+    const queued = api.pending().some((u) => u.indexOf('/train-best') >= 0);
+    return {
+      queued: queued,
+      statusText: api.text('hpoFormalStatus'),
     };
   },
 
@@ -2172,12 +2942,17 @@ const SCENARIOS = {
       ? { status: 202, body: { started: true } } : defaultHandler(url));
     const quickBody = createRequest ? createRequest.body : null;
 
-    // 正式训练：只提交 epochs 输入，其余三项取当前研究的权威执行条件
+    // 已批准切换契约：模型/尺寸/batch/轮数由用户确认；device 仍来自研究。
     await selectStudyWithRuns(api, {
       execution_status: 'COMPLETED', success_count: 2, has_success: true,
       approved_for_formal_training: true, best: bestPayload(ID_A),
       batch: 4, imgsz: 96, device: '0'}, []);
     api.setInput('hpoFormalEpochs', '7');
+    api.setInput('hpoFormalImgsz', '128');
+    api.setInput('hpoFormalBatch', '8');
+    api.setInput('hpoFormalModel', MODEL_ID_MANAGED);
+    const formalConfirm = api.$('hpoFormalConfirm');
+    if (formalConfirm) formalConfirm.checked = true;
     api.window.hpoStartFormalTraining();
     await api.drain();
     const formalRequest = api.queued('/train-best');
@@ -3580,6 +4355,8 @@ const SCENARIOS = {
       select.value = mode;
       api.window.onTuningModeChange(mode);
       await api.drain();
+      const llmConfirm = api.$('llmConditionConfirm');
+      if (llmConfirm) llmConfirm.checked = true;
       api.$('startTuningBtn').dispatch('click');
       await settleRound();
     }
@@ -3661,6 +4438,8 @@ const SCENARIOS = {
       select.value = 'keep_params';
       api.window.onTuningModeChange('keep_params');
       await api.drain();
+      const llmConfirm = api.$('llmConditionConfirm');
+      if (llmConfirm) llmConfirm.checked = true;
       api.$('startTuningBtn').dispatch('click');
       await api.drain();
       await api.respondStream('/tuning/start', [
@@ -3740,8 +4519,23 @@ const SCENARIOS = {
       reference_baseline: { run_name: 'train54', score: 0.9 },
     });
 
+    // Terminal projection now carries the frozen exploration ratio/subset and
+    // the confirmed training conditions.
+    const withRatio = await render({
+      best_iteration: 2, best_train_name: 'train60', best_metrics: roundMetrics,
+      eval_mode: 'comprehensive', kept_reference_baseline: false,
+      train_ratio_percent: 50,
+      train_subset: { selected_count: 6, train_total: 12 },
+      training_conditions: {
+        model_id: MODEL_ID_MANAGED, model_name: 'yolov8m.pt',
+        imgsz: 640, batch: 16,
+        differences: { imgsz: { reference: 320, confirmed: 640 } },
+      },
+    });
+
     return {
       keptWithScore: keptWithScore, keptNoScore: keptNoScore, improved: improved,
+      withRatio: withRatio,
       malicious: {
         name: MALICIOUS,
         overall: maliciousOverall,
@@ -4630,6 +5424,1696 @@ const SCENARIOS = {
     };
     return facts;
   },
+
+  /* A1: LLM tuning keeps its stream across a page-tab round trip. */
+  async llm_scene_tab_roundtrip(api) {
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const hold = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: 'tuning:aaaaaaaa-1111-4111-8111-111111111111',
+                          event_seq: 1, message: '感知完成', step: 'perception' }));
+    await api.flushTimeouts();
+    const before = api.text('tuningLog');
+    api.window.switchPage(0);
+    await api.drain();
+    api.window.switchPage(2);
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: 'tuning:aaaaaaaa-1111-4111-8111-111111111111',
+                          event_seq: 2, message: '决策完成', step: 'decision' }));
+    await api.flushTimeouts();
+    return {
+      before: before,
+      after: api.text('tuningLog'),
+      progressVisible: api.visible('tuningProgress'),
+      stopVisible: api.visible('stopTuningBtn'),
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+      storedMode: api.window.localStorage.getItem('autoTune.selectedMode'),
+    };
+  },
+
+  /* A2: an HPO formal-training monitor owns the shared monitor stream; a late
+     LLM tuning event must still update the LLM card and must not be claimed by
+     the HPO run's identity. */
+  async llm_scene_hpo_roundtrip(api) {
+    const llmRun = 'tuning:aaaaaaaa-1111-4111-8111-111111111111';
+    const hpoRun = 'manual:bbbbbbbb-2222-4222-8222-222222222222';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const hold = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: llmRun, event_seq: 1,
+                          message: '第一轮', step: 'perception' }));
+    await api.flushTimeouts();
+
+    api.setInput('tuningModeSelect', 'hpo');
+    api.window.onTuningModeChange('hpo');
+    await api.settle(defaultHandler);
+    api.window.locateTrainingRun(hpoRun);
+    await api.drain();
+    const hpoHold = api.respondStreamHold((url) => url.indexOf('/api/runs/') >= 0);
+    await api.drain();
+    await hpoHold.push(sse({ event: 'training_log', run_id: hpoRun, event_seq: 1,
+                             message: 'HPO 正式训练日志' }));
+    await api.flushTimeouts();
+
+    await hold.push(sse({ status: 'running', run_id: llmRun, event_seq: 2,
+                          message: '第二轮', step: 'decision' }));
+    await api.flushTimeouts();
+    const llmLogWhileHpo = api.text('tuningLog');
+    const monitorLog = api.text('monitorLog');
+
+    api.setInput('tuningModeSelect', 'full');
+    api.window.onTuningModeChange('full');
+    await api.settle(pageHandler);
+    return {
+      llmLogWhileHpo: llmLogWhileHpo,
+      llmLogAfterReturn: api.text('tuningLog'),
+      monitorLog: monitorLog,
+      llmProgressVisible: api.visible('tuningProgress'),
+      hpoProgressVisible: api.visible('hpoProgressCard'),
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+      storedMode: api.window.localStorage.getItem('autoTune.selectedMode'),
+    };
+  },
+
+  /* A3: a page reload re-attaches to the server-owned tuning run, replays its
+     events read-only and renders the terminal report card. */
+  async llm_refresh_recovery(api) {
+    const llmRun = 'tuning:aaaaaaaa-1111-4111-8111-111111111111';
+    const state = { running: true, run_id: llmRun, run_kind: 'tuning',
+                    status: 'running', phase: 'executing',
+                    last_event: { seq: 5, type: 'run_event', at: '2026-11-19T00:00:00Z',
+                                  message: '训练中' },
+                    terminal_reason: null, run_name: null,
+                    updated_at: '2026-11-19T00:00:00Z' };
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.window.localStorage.setItem('autoTune.lastTuningRunId', llmRun);
+    api.fireDomReady();
+    await api.settleExceptStream((url) => {
+      if (url.indexOf('/api/tuning/status') >= 0) return { status: 200, body: state };
+      return pageHandler(url);
+    });
+    const streamUrl = api.requestLog.filter((u) => u.indexOf('/api/runs/') >= 0)[0] || null;
+    const rec = api.respondStreamHold((url) => url.indexOf('/api/runs/') >= 0);
+    await api.drain();
+    await rec.push(sse({ status: 'running', run_id: llmRun, event_seq: 6,
+                         message: '恢复后的日志', step: 'execute' }));
+    await rec.push(sse({ status: 'completed', run_id: llmRun, event_seq: 7,
+                         message: '调优完成',
+                         result: { best_iteration: 1, best_train_name: 'train77',
+                                   best_metrics: { mAP50: 0.8, mAP50_95: 0.6,
+                                                   precision: 0.7, recall: 0.9 },
+                                   eval_mode: 'quick', final_summary_status: 'generated',
+                                   llm_summary_status: 'ok' } }));
+    const ptAsk = api.pending().find((u) => u.indexOf('/best-pt-status') >= 0) || null;
+    if (ptAsk) {
+      await api.respond('/best-pt-status', 200, {
+        run_id: llmRun, run_name: 'train77', available: true,
+        reason_code: null,
+        download_url: '/api/experiments/' + encodeURIComponent(llmRun) +
+          '/best-pt?run_name=train77',
+      });
+    }
+    const ptBtn = api.$('llmBestPtBtn');
+    const ptEnabled = !!(ptBtn && !ptBtn.disabled);
+    if (ptBtn) ptBtn.dispatch('click');
+    await api.flushTimeouts();
+    await rec.end();
+    return {
+      streamUrl: streamUrl,
+      statusText: api.text('tuningStatus'),
+      logText: api.text('tuningLog'),
+      bestVisible: api.visible('bestResult'),
+      bestText: api.text('bestResultContent'),
+      saveTarget: api.$('saveReportBtn') ? api.$('saveReportBtn').dataset.trainName : null,
+      noteHidden: api.$('tuningRecoveryNote').classList.contains('hidden'),
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+      analysisRequests: api.requestLog.filter((u) =>
+        u.indexOf('/api/training/analyze') >= 0 || u.indexOf('/api/dataset/analyze') >= 0),
+      storedRun: api.window.localStorage.getItem('autoTune.lastTuningRunId'),
+      ptAsk: ptAsk,
+      ptEnabled: ptEnabled,
+      ptNote: api.text('llmBestPtNote'),
+      downloads: api.downloads.slice(),
+    };
+  },
+
+  /* The best iteration card disables PT when the file is not there, with a reason. */
+  async llm_best_pt_missing(api) {
+    const llmRun = 'tuning:bbbbbbbb-2222-4222-8222-222222222222';
+    const state = { running: false, run_id: llmRun, run_kind: 'tuning',
+                    status: 'completed', phase: 'terminal',
+                    last_event: { seq: 9, type: 'tuning_terminal',
+                                  at: '2026-11-19T00:00:00Z', message: '调优完成' },
+                    terminal_reason: '调优完成', run_name: null,
+                    updated_at: '2026-11-19T00:00:00Z' };
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.window.localStorage.setItem('autoTune.lastTuningRunId', llmRun);
+    api.fireDomReady();
+    await api.settleExceptStream((url) => {
+      if (url.indexOf('/api/tuning/status') >= 0) return { status: 200, body: state };
+      return pageHandler(url);
+    });
+    const rec = api.respondStream((url) => url.indexOf('/api/runs/') >= 0, [
+      sse({ status: 'completed', run_id: llmRun, event_seq: 10,
+            message: '调优完成',
+            result: { best_iteration: 1, best_train_name: 'train9',
+                      best_metrics: { mAP50: 0.4 }, eval_mode: 'quick',
+                      final_summary_status: 'generated', llm_summary_status: 'ok' } }),
+    ]);
+    await rec;
+    await api.respond('/best-pt-status', 200, {
+      run_id: llmRun, run_name: 'train9', available: false,
+      reason_code: 'BEST_PT_MISSING', download_url: null,
+    });
+    await api.flushTimeouts();
+    const btn = api.$('llmBestPtBtn');
+    return {
+      bestVisible: api.visible('bestResult'),
+      ptDisabled: !!(btn && btn.disabled),
+      ptNote: api.text('llmBestPtNote'),
+    };
+  },
+
+  /* A4: a terminal run whose controller is gone still restores a terminal
+     status and says honestly that no report is available. */
+  async llm_recovery_terminal_without_report(api) {
+    const llmRun = 'tuning:cccccccc-3333-4333-8333-333333333333';
+    const state = { running: false, run_id: llmRun, run_kind: 'tuning',
+                    status: 'completed', phase: 'terminal',
+                    last_event: { seq: 9, type: 'tuning_terminal',
+                                  at: '2026-11-19T00:00:00Z', message: '调优完成' },
+                    terminal_reason: '调优完成', run_name: null,
+                    updated_at: '2026-11-19T00:00:00Z' };
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.window.localStorage.setItem('autoTune.lastTuningRunId', llmRun);
+    api.fireDomReady();
+    await api.settleExceptStream((url) => {
+      if (url.indexOf('/api/tuning/status') >= 0) return { status: 200, body: state };
+      return pageHandler(url);
+    });
+    const rec = api.respondStream((url) => url.indexOf('/api/runs/') >= 0, [
+      sse({ status: 'completed', run_id: llmRun, event_seq: 10,
+            message: '调优完成', replay_truncated: true }),
+    ]);
+    await rec;
+    await api.flushTimeouts();
+    return {
+      statusText: api.text('tuningStatus'),
+      noteVisible: !api.$('tuningRecoveryNote').classList.contains('hidden'),
+      noteText: api.text('tuningRecoveryNote'),
+      bestVisible: api.visible('bestResult'),
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+    };
+  },
+
+  /* A5: invalid stored identifiers are cleared without touching a run stream. */
+  async llm_recovery_invalid(api) {
+    api.window.localStorage.setItem('autoTune.selectedMode', 'not-a-mode');
+    api.window.localStorage.setItem('autoTune.lastTuningRunId', 'manual:not-a-tuning-run');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    return {
+      mode: api.$('tuningModeSelect').value,
+      storedMode: api.window.localStorage.getItem('autoTune.selectedMode'),
+      storedRun: api.window.localStorage.getItem('autoTune.lastTuningRunId'),
+      runStreamRequests: api.requestLog.filter((u) => u.indexOf('/api/runs/') >= 0).length,
+    };
+  },
+
+  /* A6: a running server task wins over a stale stored identifier. */
+  async llm_recovery_server_wins(api) {
+    const liveRun = 'tuning:dddddddd-4444-4444-8444-444444444444';
+    const state = { running: true, run_id: liveRun, run_kind: 'tuning',
+                    status: 'running', phase: 'executing',
+                    last_event: { seq: 2, type: 'run_event', at: '2026-11-19T00:00:00Z',
+                                  message: '运行中' },
+                    terminal_reason: null, run_name: null,
+                    updated_at: '2026-11-19T00:00:00Z' };
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.window.localStorage.setItem('autoTune.lastTuningRunId',
+      'tuning:eeeeeeee-5555-4555-8555-555555555555');
+    api.fireDomReady();
+    await api.settleExceptStream((url) => {
+      if (url.indexOf('/api/tuning/status') >= 0) return { status: 200, body: state };
+      return pageHandler(url);
+    });
+    const streamUrl = api.requestLog.filter((u) => u.indexOf('/api/runs/') >= 0)[0] || null;
+    const rec = api.respondStreamHold((url) => url.indexOf('/api/runs/') >= 0);
+    await api.drain();
+    await rec.push(sse({ status: 'running', run_id: liveRun, event_seq: 3,
+                         message: '服务器任务日志' }));
+    await api.flushTimeouts();
+    return {
+      streamUrl: streamUrl,
+      logText: api.text('tuningLog'),
+      storedRun: api.window.localStorage.getItem('autoTune.lastTuningRunId'),
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+    };
+  },
+
+  /* A17: a fresh browser with no local storage adopts the server's completed
+     tuning run and restores its persisted best result, read-only. */
+  async llm_recovery_completed_without_storage(api) {
+    const llmRun = 'tuning:aaaaaaaa-2222-4222-8222-222222222222';
+    const result = {
+      best_iteration: 2, best_train_name: 'train_new',
+      best_metrics: { mAP50: 0.75, mAP50_95: 0.5, precision: 0.6, recall: 0.7 },
+      eval_mode: 'quick', final_summary_status: 'generated', llm_summary_status: 'ok',
+    };
+    const state = { running: false, run_id: llmRun, run_kind: 'tuning',
+                    status: 'completed', phase: 'terminal',
+                    last_event: { seq: 9, type: 'tuning_terminal',
+                                  at: '2026-11-24T00:00:00Z', message: '调优完成' },
+                    terminal_reason: '调优完成', run_name: null,
+                    updated_at: '2026-11-24T00:00:00Z', result: result };
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settleExceptStream((url) => {
+      if (url.indexOf('/api/tuning/status') >= 0) return { status: 200, body: state };
+      return pageHandler(url);
+    });
+    const streamUrl = api.requestLog.filter((u) => u.indexOf('/api/runs/') >= 0)[0] || null;
+    await api.respondStream((url) => url.indexOf('/api/runs/') >= 0, [
+      sse({ status: 'completed', run_id: llmRun, event_seq: 10,
+            message: '调优完成', replay_truncated: true, result: result }),
+    ]);
+    const ptAsk = api.pending().find((u) => u.indexOf('/best-pt-status') >= 0) || null;
+    if (ptAsk) {
+      await api.respond('/best-pt-status', 200, {
+        run_id: llmRun, run_name: 'train_new', available: true, reason_code: null,
+        download_url: '/api/experiments/' + encodeURIComponent(llmRun) +
+          '/best-pt?run_name=train_new',
+      });
+    }
+    const ptBtn = api.$('llmBestPtBtn');
+    const browseBtn = api.$('llmBestBrowseBtn');
+    if (ptBtn) ptBtn.dispatch('click', {});
+    if (browseBtn) browseBtn.dispatch('click', {});
+    await api.drain();
+    const browseAsk = api.queued('/run-files');
+    return {
+      streamUrl: streamUrl,
+      statusText: api.text('tuningStatus'),
+      bestVisible: api.visible('bestResult'),
+      bestText: api.text('bestResultContent'),
+      saveTarget: api.$('saveReportBtn').dataset.trainName || null,
+      storedRun: api.window.localStorage.getItem('autoTune.lastTuningRunId'),
+      ptEnabled: !!(ptBtn && !ptBtn.disabled),
+      browseEnabled: !!(browseBtn && !browseBtn.disabled),
+      downloads: api.downloads.slice(),
+      browseUrl: browseAsk ? browseAsk.url : null,
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+      analysisRequests: api.requestLog.filter((u) =>
+        u.indexOf('/api/training/analyze') >= 0 || u.indexOf('/api/dataset/analyze') >= 0),
+    };
+  },
+
+  /* A18: a stale stored identifier must not hide the server's completed run. */
+  async llm_recovery_stale_storage_adopts_server_result(api) {
+    const staleRun = 'tuning:bbbbbbbb-3333-4333-8333-333333333333';
+    const serverRun = 'tuning:bbbbbbbb-4444-4444-8444-444444444444';
+    const result = {
+      best_iteration: 1, best_train_name: 'train_server',
+      best_metrics: { mAP50: 0.66 }, eval_mode: 'quick',
+    };
+    const state = { running: false, run_id: serverRun, run_kind: 'tuning',
+                    status: 'completed', phase: 'terminal',
+                    last_event: { seq: 4, type: 'tuning_terminal',
+                                  at: '2026-11-24T00:00:00Z', message: '调优完成' },
+                    terminal_reason: '调优完成', run_name: null,
+                    updated_at: '2026-11-24T00:00:00Z', result: result };
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.window.localStorage.setItem('autoTune.lastTuningRunId', staleRun);
+    api.fireDomReady();
+    await api.settleExceptStream((url) => {
+      if (url.indexOf('/api/tuning/status') >= 0) return { status: 200, body: state };
+      return pageHandler(url);
+    });
+    const streamUrl = api.requestLog.filter((u) => u.indexOf('/api/runs/') >= 0)[0] || null;
+    await api.respondStream((url) => url.indexOf('/api/runs/') >= 0, [
+      sse({ status: 'completed', run_id: serverRun, event_seq: 5,
+            message: '调优完成', replay_truncated: true, result: result }),
+    ]);
+    const ptAsk = api.pending().find((u) => u.indexOf('/best-pt-status') >= 0) || null;
+    if (ptAsk) {
+      await api.respond('/best-pt-status', 200, {
+        run_id: serverRun, run_name: 'train_server', available: false,
+        reason_code: 'BEST_PT_MISSING', download_url: null,
+      });
+    }
+    await api.flushTimeouts();
+    return {
+      streamUrl: streamUrl,
+      bestVisible: api.visible('bestResult'),
+      bestText: api.text('bestResultContent'),
+      saveTarget: api.$('saveReportBtn').dataset.trainName || null,
+      storedRun: api.window.localStorage.getItem('autoTune.lastTuningRunId'),
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+    };
+  },
+
+  /* A19: page opened while a task runs; the background completion arrives on
+     the attached stream even though this browser never stored any run id. */
+  async llm_recovery_background_completes_without_storage(api) {
+    const llmRun = 'tuning:cccccccc-5555-4555-8555-555555555555';
+    const running = { running: true, run_id: llmRun, run_kind: 'tuning',
+                      status: 'running', phase: 'executing',
+                      last_event: { seq: 2, type: 'run_event',
+                                    at: '2026-11-24T00:00:00Z', message: '后台任务运行' },
+                      terminal_reason: null, run_name: null,
+                      updated_at: '2026-11-24T00:00:00Z', result: null };
+    const result = {
+      best_iteration: 1, best_train_name: 'train_bg',
+      best_metrics: { mAP50: 0.41 }, eval_mode: 'quick',
+    };
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settleExceptStream((url) => {
+      if (url.indexOf('/api/tuning/status') >= 0) return { status: 200, body: running };
+      return pageHandler(url);
+    });
+    const rec = api.respondStreamHold((url) => url.indexOf('/api/runs/') >= 0);
+    await api.drain();
+    await rec.push(sse({ status: 'running', run_id: llmRun, event_seq: 3,
+                         message: '后台任务运行中' }));
+    await rec.push(sse({ status: 'completed', run_id: llmRun, event_seq: 4,
+                         message: '调优完成', result: result }));
+    const ptAsk = api.pending().find((u) => u.indexOf('/best-pt-status') >= 0) || null;
+    if (ptAsk) {
+      await api.respond('/best-pt-status', 200, {
+        run_id: llmRun, run_name: 'train_bg', available: true, reason_code: null,
+        download_url: '/api/experiments/' + encodeURIComponent(llmRun) +
+          '/best-pt?run_name=train_bg',
+      });
+    }
+    await api.flushTimeouts();
+    return {
+      statusText: api.text('tuningStatus'),
+      bestVisible: api.visible('bestResult'),
+      bestText: api.text('bestResultContent'),
+      saveTarget: api.$('saveReportBtn').dataset.trainName || null,
+      storedRun: api.window.localStorage.getItem('autoTune.lastTuningRunId'),
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+    };
+  },
+
+  /* A20: a late initialization status reply must never override a task that was
+     accepted while the query was in flight. */
+  async llm_recovery_late_status_cannot_override_new_task(api) {
+    const oldRun = 'tuning:dddddddd-6666-4666-8666-666666666666';
+    const newRun = 'tuning:dddddddd-7777-4777-8777-777777777777';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.drain();
+    const initStatusPending = api.pending().some(
+      (u) => u.indexOf('/api/tuning/status') >= 0);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const hold = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: newRun, event_seq: 1,
+                          message: '任务 B' }));
+    await api.flushTimeouts();
+    await api.respond('/api/tuning/status', 200, {
+      running: false, run_id: oldRun, run_kind: 'tuning', status: 'completed',
+      phase: 'terminal',
+      last_event: { seq: 9, type: 'tuning_terminal',
+                    at: '2026-11-24T00:00:00Z', message: '旧任务完成' },
+      terminal_reason: '调优完成', run_name: null,
+      updated_at: '2026-11-24T00:00:00Z',
+      result: { best_iteration: 1, best_train_name: 'train_old',
+                best_metrics: { mAP50: 0.9 }, eval_mode: 'quick' },
+    });
+    await api.drain();
+    return {
+      initStatusPending: initStatusPending,
+      statusText: api.text('tuningStatus'),
+      logText: api.text('tuningLog'),
+      bestVisible: api.visible('bestResult'),
+      storedRun: api.window.localStorage.getItem('autoTune.lastTuningRunId'),
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+    };
+  },
+
+  /* A7: stopping asks the server, then renders the authoritative terminal. */
+  async llm_stop_uses_server_terminal(api) {
+    const llmRun = 'tuning:ffffffff-6666-4666-8666-666666666666';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const hold = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: llmRun, event_seq: 1,
+                          message: '训练中' }));
+    await api.flushTimeouts();
+    api.window.stopTuning();
+    await api.drain();
+    await api.respond('/tuning/stop', 200,
+      { status: 'stopped', running: false, status_message: 'cancelled' });
+    await api.drain();
+    await api.respond('/api/tuning/status', 200, {
+      running: false, run_id: llmRun, run_kind: 'tuning', status: 'cancelled',
+      phase: 'terminal', terminal_reason: '训练已取消',
+      last_event: { seq: 2, type: 'tuning_terminal', at: '2026-11-19T00:00:00Z',
+                    message: '训练已取消' },
+      run_name: null, updated_at: '2026-11-19T00:00:00Z' });
+    await api.drain();
+    await api.flushTimeouts();
+    return {
+      statusText: api.text('tuningStatus'),
+      stopVisible: api.visible('stopTuningBtn'),
+      startVisible: api.visible('startTuningBtn'),
+      stopRequests: api.requestLog.filter((u) => u.indexOf('/tuning/stop') >= 0).length,
+    };
+  },
+
+  /* A8: a failed stop POST must keep the running task monitored and stoppable. */
+  async llm_stop_post_500_keeps_monitoring(api) {
+    const llmRun = 'tuning:11111111-7777-4777-8777-777777777777';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const hold = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: llmRun, event_seq: 1, message: '运行中' }));
+    await api.flushTimeouts();
+    api.window.stopTuning();
+    await api.drain();
+    await api.respond('/tuning/stop', 500, { error_code: 'STOP_FAILED', error: 'boom' });
+    await api.drain();
+    await api.respond('/api/tuning/status', 200, {
+      running: true, run_id: llmRun, run_kind: 'tuning', status: 'running',
+      phase: 'executing', terminal_reason: null, run_name: null,
+      last_event: { seq: 1, type: 'run_event', at: '2026-11-19T00:00:00Z' },
+      updated_at: '2026-11-19T00:00:00Z' });
+    await api.drain();
+    const statusAfterFailure = api.text('tuningStatus');
+    await hold.push(sse({ status: 'running', run_id: llmRun, event_seq: 2,
+                          message: '失败后仍在监控' }));
+    await api.flushTimeouts();
+    return {
+      statusAfterFailure: statusAfterFailure,
+      logAfterFailure: api.text('tuningLog'),
+      noteVisible: !api.$('tuningRecoveryNote').classList.contains('hidden'),
+      noteText: api.text('tuningRecoveryNote'),
+      refreshVisible: api.visible('tuningStateRefreshBtn'),
+      stopVisible: api.visible('stopTuningBtn'),
+      stopDisabled: !!api.$('stopTuningBtn').disabled,
+      startVisible: api.visible('startTuningBtn'),
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+    };
+  },
+
+  /* A9: a status query failure also keeps monitoring and the stop entry. */
+  async llm_stop_status_500_keeps_monitoring(api) {
+    const llmRun = 'tuning:22222222-8888-4888-8888-888888888888';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const hold = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: llmRun, event_seq: 1, message: '运行中' }));
+    await api.flushTimeouts();
+    api.window.stopTuning();
+    await api.drain();
+    await api.respond('/tuning/stop', 200,
+      { status: 'stopped', running: false, status_message: 'cancelled' });
+    await api.drain();
+    await api.respond('/api/tuning/status', 500, { error: 'boom' });
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: llmRun, event_seq: 2,
+                          message: '状态失败后仍在监控' }));
+    await api.flushTimeouts();
+    return {
+      statusText: api.text('tuningStatus'),
+      logText: api.text('tuningLog'),
+      noteVisible: !api.$('tuningRecoveryNote').classList.contains('hidden'),
+      noteText: api.text('tuningRecoveryNote'),
+      refreshVisible: api.visible('tuningStateRefreshBtn'),
+      stopVisible: api.visible('stopTuningBtn'),
+      stopDisabled: !!api.$('stopTuningBtn').disabled,
+      startVisible: api.visible('startTuningBtn'),
+    };
+  },
+
+  /* A10: a network failure of both the stop request and the status query. */
+  async llm_stop_network_failure_keeps_monitoring(api) {
+    const llmRun = 'tuning:33333333-9999-4999-8999-999999999999';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const hold = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: llmRun, event_seq: 1, message: '运行中' }));
+    await api.flushTimeouts();
+    api.window.stopTuning();
+    await api.drain();
+    await api.reject('/tuning/stop');
+    await api.drain();
+    await api.reject('/api/tuning/status');
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: llmRun, event_seq: 2,
+                          message: '网络失败后仍在监控' }));
+    await api.flushTimeouts();
+    return {
+      statusText: api.text('tuningStatus'),
+      logText: api.text('tuningLog'),
+      noteVisible: !api.$('tuningRecoveryNote').classList.contains('hidden'),
+      noteText: api.text('tuningRecoveryNote'),
+      refreshVisible: api.visible('tuningStateRefreshBtn'),
+      stopVisible: api.visible('stopTuningBtn'),
+      stopDisabled: !!api.$('stopTuningBtn').disabled,
+      startVisible: api.visible('startTuningBtn'),
+    };
+  },
+
+  /* A11: server still running after stop -> restore a status button *and* a
+     live read-only stream, then render the later terminal. */
+  async llm_stop_running_reattaches_when_needed(api) {
+    const llmRun = 'tuning:44444444-aaaa-4aaa-8aaa-aaaaaaaaaaaa';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const hold = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: llmRun, event_seq: 1, message: '原流' }));
+    await api.flushTimeouts();
+    await hold.end();
+    api.window.stopTuning();
+    await api.drain();
+    await api.respond('/tuning/stop', 200,
+      { status: 'stopped', running: false, status_message: 'cancelled' });
+    await api.drain();
+    await api.respond('/api/tuning/status', 200, {
+      running: true, run_id: llmRun, run_kind: 'tuning', status: 'running',
+      phase: 'executing', terminal_reason: null, run_name: null,
+      last_event: { seq: 1, type: 'run_event', at: '2026-11-19T00:00:00Z' },
+      updated_at: '2026-11-19T00:00:00Z' });
+    await api.drain();
+    const reattached = api.pending().some((u) => u.indexOf('/api/runs/') >= 0);
+    const rec = api.respondStreamHold((url) => url.indexOf('/api/runs/') >= 0);
+    await api.drain();
+    await rec.push(sse({ status: 'cancelled', run_id: llmRun, event_seq: 2,
+                         message: '训练已取消' }));
+    await api.flushTimeouts();
+    await rec.end();
+    return {
+      reattached: reattached,
+      statusText: api.text('tuningStatus'),
+      logText: api.text('tuningLog'),
+      stopVisible: api.visible('stopTuningBtn'),
+      startVisible: api.visible('startTuningBtn'),
+    };
+  },
+
+  /* A12: a late stop reply from task A must not overwrite the accepted task B. */
+  async llm_late_stop_response_does_not_override_new_task(api) {
+    const runA = 'tuning:55555555-bbbb-4bbb-8bbb-bbbbbbbbbbbb';
+    const runB = 'tuning:66666666-cccc-4ccc-8ccc-cccccccccccc';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const holdA = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await holdA.push(sse({ status: 'running', run_id: runA, event_seq: 1, message: '任务 A' }));
+    await api.flushTimeouts();
+    api.window.stopTuning();
+    await api.drain();
+    // Before A's stop answers, a new task B is accepted (test drives the
+    // server acceptance; the UI must switch scene identity).
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const holdB = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await holdB.push(sse({ status: 'running', run_id: runB, event_seq: 1, message: '任务 B' }));
+    await api.flushTimeouts();
+    const afterB = api.text('tuningLog');
+    // A's late stop reply and its terminal state must be ignored.
+    await api.respond('/tuning/stop', 200,
+      { status: 'stopped', running: false, status_message: 'cancelled' });
+    await api.drain();
+    const lateStatusAsked = api.pending().some((u) => u.indexOf('/api/tuning/status') >= 0);
+    // A's delayed EOF arrives after B owns the card: its finally must be inert.
+    await holdA.end();
+    await api.drain();
+    return {
+      afterB: afterB,
+      statusText: api.text('tuningStatus'),
+      logText: api.text('tuningLog'),
+      stopVisible: api.visible('stopTuningBtn'),
+      startVisible: api.visible('startTuningBtn'),
+      storedRun: api.window.localStorage.getItem('autoTune.lastTuningRunId'),
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+      lateStatusAsked: lateStatusAsked,
+    };
+  },
+
+  /* A13: an old result card is not reused by a newly accepted task. */
+  async llm_new_task_clears_old_result(api) {
+    const oldRun = 'tuning:77777777-dddd-4ddd-8ddd-dddddddddddd';
+    const newRun = 'tuning:88888888-eeee-4eee-8eee-eeeeeeeeeeee';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const holdOld = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await holdOld.push(sse({ status: 'completed', run_id: oldRun, event_seq: 1,
+                             message: '旧任务完成',
+                             result: { best_iteration: 1, best_train_name: 'train_old',
+                                       best_metrics: { mAP50: 0.9 }, eval_mode: 'quick' } }));
+    await api.flushTimeouts();
+    const oldVisible = api.visible('bestResult');
+    const oldTarget = api.$('saveReportBtn').dataset.trainName;
+
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const holdNew = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    const clearedOnAccept = !api.visible('bestResult');
+    const clearedTarget = api.$('saveReportBtn').dataset.trainName;
+    await holdNew.push(sse({ status: 'running', run_id: newRun, event_seq: 1,
+                             message: '新任务运行' }));
+    await api.flushTimeouts();
+    const whileRunning = { visible: api.visible('bestResult'),
+                           target: api.$('saveReportBtn').dataset.trainName || null };
+    await holdNew.push(sse({ status: 'failed', run_id: newRun, event_seq: 2,
+                             message: '新任务失败' }));
+    await api.flushTimeouts();
+    return {
+      oldVisible: oldVisible,
+      oldTarget: oldTarget,
+      clearedOnAccept: clearedOnAccept,
+      clearedTarget: clearedTarget || null,
+      whileRunning: whileRunning,
+      afterFailure: { visible: api.visible('bestResult'),
+                      target: api.$('saveReportBtn').dataset.trainName || null,
+                      statusText: api.text('tuningStatus'),
+                      noteVisible: !api.$('tuningRecoveryNote').classList.contains('hidden') },
+    };
+  },
+
+  /* A14: a rejected new start keeps the previous legal task context. */
+  async llm_rejected_start_keeps_old_result(api) {
+    const oldRun = 'tuning:99999999-ffff-4fff-8fff-ffffffffffff';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const holdOld = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await holdOld.push(sse({ status: 'completed', run_id: oldRun, event_seq: 1,
+                             message: '旧任务完成',
+                             result: { best_iteration: 1, best_train_name: 'train_keep',
+                                       best_metrics: { mAP50: 0.9 }, eval_mode: 'quick' } }));
+    await api.flushTimeouts();
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    await api.respond('/tuning/start', 422,
+      { error_code: 'INVALID_MODE', error: 'rejected' });
+    await api.drain();
+    return {
+      bestVisible: api.visible('bestResult'),
+      saveTarget: api.$('saveReportBtn').dataset.trainName || null,
+      statusText: api.text('tuningStatus'),
+    };
+  },
+
+  /* A14b: a rejected second start keeps the running task's stop entry and
+     monitoring; it must not hide the only way to stop the live task. */
+  async llm_rejected_start_keeps_running_monitor(api) {
+    const runA = 'tuning:12121212-3434-4434-8434-343434343434';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const hold = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: runA, event_seq: 1, message: '任务 A 运行中' }));
+    await api.flushTimeouts();
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    await api.respond('/tuning/start', 409,
+      { error_code: 'RUN_ALREADY_ACTIVE', error: '已有活动调优运行' });
+    await api.drain();
+    const afterReject = {
+      stopVisible: api.visible('stopTuningBtn'),
+      startVisible: api.visible('startTuningBtn'),
+      statusText: api.text('tuningStatus'),
+    };
+    await hold.push(sse({ status: 'running', run_id: runA, event_seq: 2,
+                          message: '拒绝后仍在监控' }));
+    await api.flushTimeouts();
+    return {
+      afterReject: afterReject,
+      logText: api.text('tuningLog'),
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+    };
+  },
+
+  /* A15: adopting a different run also switches result ownership. */
+  async llm_recovery_switches_result_ownership(api) {
+    const oldRun = 'tuning:aaaaaaaa-1111-4111-8111-111111111111';
+    const newRun = 'tuning:bbbbbbbb-2222-4222-8222-222222222222';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const holdOld = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await holdOld.push(sse({ status: 'completed', run_id: oldRun, event_seq: 1,
+                             message: '旧任务完成',
+                             result: { best_iteration: 1, best_train_name: 'train_old',
+                                       best_metrics: { mAP50: 0.9 }, eval_mode: 'quick' } }));
+    await api.flushTimeouts();
+    await api.settle(pageHandler);
+    api.window.localStorage.setItem('autoTune.lastTuningRunId', newRun);
+    const recovered = api.window.initTuningRecovery();
+    await api.drain();
+    await api.respond('/api/tuning/status', 200, {
+      running: true, run_id: newRun, run_kind: 'tuning', status: 'running',
+      phase: 'executing', terminal_reason: null, run_name: null,
+      last_event: { seq: 0, type: 'run_event', at: '2026-11-19T00:00:00Z' },
+      updated_at: '2026-11-19T00:00:00Z' });
+    await recovered;
+    await api.drain();
+    const rec = api.respondStreamHold((url) => url.indexOf('/api/runs/') >= 0);
+    await api.drain();
+    await api.flushTimeouts();
+    return {
+      bestVisible: api.visible('bestResult'),
+      saveTarget: api.$('saveReportBtn').dataset.trainName || null,
+      logText: api.text('tuningLog'),
+      statusText: api.text('tuningStatus'),
+    };
+  },
+
+  /* A16: a late EOF of the original start stream must not override an
+     unconfirmed stop; the server is queried and the read-only stream restored. */
+  async llm_stop_failure_then_delayed_eof(api) {
+    const llmRun = 'tuning:13131313-1414-4414-8414-141414141414';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const hold = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: llmRun, event_seq: 1, message: '运行中' }));
+    await api.flushTimeouts();
+    api.window.stopTuning();
+    await api.drain();
+    await api.respond('/tuning/stop', 500, { error: 'stop failed' });
+    await api.drain();
+    await api.respond('/api/tuning/status', 500, { error: 'status failed' });
+    await api.drain();
+    await hold.end();
+    await api.drain();
+    const afterEof = {
+      stopVisible: api.visible('stopTuningBtn'),
+      startVisible: api.visible('startTuningBtn'),
+      refreshVisible: api.visible('tuningStateRefreshBtn'),
+      statusText: api.text('tuningStatus'),
+      noteText: api.text('tuningRecoveryNote'),
+    };
+    await api.respond('/api/tuning/status', 200, {
+      running: true, run_id: llmRun, run_kind: 'tuning', status: 'running',
+      phase: 'executing', terminal_reason: null, run_name: null,
+      last_event: { seq: 1, type: 'run_event', at: '2026-11-19T00:00:00Z' },
+      updated_at: '2026-11-19T00:00:00Z' });
+    await api.drain();
+    const reattached = api.pending().some((u) => u.indexOf('/api/runs/') >= 0);
+    const rec = api.respondStreamHold((url) => url.indexOf('/api/runs/') >= 0);
+    await api.drain();
+    await rec.push(sse({ status: 'cancelled', run_id: llmRun, event_seq: 2,
+                         message: '训练已取消' }));
+    await api.flushTimeouts();
+    await rec.end();
+    return {
+      afterEof: afterEof,
+      reattached: reattached,
+      finalStatus: api.text('tuningStatus'),
+      stopVisible: api.visible('stopTuningBtn'),
+      startVisible: api.visible('startTuningBtn'),
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+    };
+  },
+
+  /* A17: a delayed transport failure on the start stream behaves like EOF. */
+  async llm_stop_failure_then_delayed_network_error(api) {
+    const llmRun = 'tuning:15151515-1616-4616-8616-161616161616';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const hold = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: llmRun, event_seq: 1, message: '运行中' }));
+    await api.flushTimeouts();
+    api.window.stopTuning();
+    await api.drain();
+    await api.respond('/tuning/stop', 500, { error: 'stop failed' });
+    await api.drain();
+    await api.respond('/api/tuning/status', 500, { error: 'status failed' });
+    await api.drain();
+    await hold.fail('socket reset');
+    await api.drain();
+    const afterError = {
+      stopVisible: api.visible('stopTuningBtn'),
+      startVisible: api.visible('startTuningBtn'),
+      refreshVisible: api.visible('tuningStateRefreshBtn'),
+      logText: api.text('tuningLog'),
+    };
+    await api.respond('/api/tuning/status', 200, {
+      running: false, run_id: llmRun, run_kind: 'tuning', status: 'cancelled',
+      phase: 'terminal', terminal_reason: '训练已取消', run_name: null,
+      last_event: { seq: 1, type: 'run_event', at: '2026-11-19T00:00:00Z' },
+      updated_at: '2026-11-19T00:00:00Z' });
+    await api.drain();
+    return {
+      afterError: afterError,
+      finalStatus: api.text('tuningStatus'),
+      stopVisible: api.visible('stopTuningBtn'),
+      startVisible: api.visible('startTuningBtn'),
+      startRequests: api.requestLog.filter((u) => u.indexOf('/tuning/start') >= 0).length,
+    };
+  },
+
+  /* A18: stop accepted but still running, then the start stream EOFs. */
+  async llm_stop_success_running_then_stream_eof(api) {
+    const llmRun = 'tuning:17171717-1818-4818-8818-181818181818';
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.$('tuningForm').dispatch('submit', { preventDefault() {} });
+    await api.drain();
+    const hold = api.respondStreamHold('/tuning/start');
+    await api.drain();
+    await hold.push(sse({ status: 'running', run_id: llmRun, event_seq: 1, message: '运行中' }));
+    await api.flushTimeouts();
+    api.window.stopTuning();
+    await api.drain();
+    await api.respond('/tuning/stop', 200,
+      { status: 'stopped', running: false, status_message: 'cancelled' });
+    await api.drain();
+    await api.respond('/api/tuning/status', 200, {
+      running: true, run_id: llmRun, run_kind: 'tuning', status: 'running',
+      phase: 'executing', terminal_reason: null, run_name: null,
+      last_event: { seq: 1, type: 'run_event', at: '2026-11-19T00:00:00Z' },
+      updated_at: '2026-11-19T00:00:00Z' });
+    await api.drain();
+    await hold.end();
+    await api.drain();
+    const afterEof = {
+      stopVisible: api.visible('stopTuningBtn'),
+      startVisible: api.visible('startTuningBtn'),
+    };
+    await api.respond('/api/tuning/status', 200, {
+      running: true, run_id: llmRun, run_kind: 'tuning', status: 'running',
+      phase: 'executing', terminal_reason: null, run_name: null,
+      last_event: { seq: 1, type: 'run_event', at: '2026-11-19T00:00:00Z' },
+      updated_at: '2026-11-19T00:00:00Z' });
+    await api.drain();
+    const reattached = api.pending().some((u) => u.indexOf('/api/runs/') >= 0);
+    const rec = api.respondStreamHold((url) => url.indexOf('/api/runs/') >= 0);
+    await api.drain();
+    await rec.push(sse({ status: 'completed', run_id: llmRun, event_seq: 2,
+                         message: '调优完成',
+                         result: { best_iteration: 1, best_train_name: 'train_eof',
+                                   best_metrics: { mAP50: 0.7 }, eval_mode: 'quick' } }));
+    await api.flushTimeouts();
+    await rec.end();
+    return {
+      afterEof: afterEof,
+      reattached: reattached,
+      finalStatus: api.text('tuningStatus'),
+      stopVisible: api.visible('stopTuningBtn'),
+      startVisible: api.visible('startTuningBtn'),
+      saveTarget: api.$('saveReportBtn').dataset.trainName || null,
+    };
+  },
+
+  /* A19: late network rejection of a superseded stream-loss status query. */
+  async llm_stale_loss_query_network_failure(api) {
+    return staleLossQuery(api, () => api.reject('/api/tuning/status'));
+  },
+
+  /* A20: same stale query, HTTP 500. */
+  async llm_stale_loss_query_http_500(api) {
+    return staleLossQuery(api, () => api.respond('/api/tuning/status', 500, { error: 'late' }));
+  },
+
+  /* A21: same stale query, unparseable JSON body. */
+  async llm_stale_loss_query_invalid_json(api) {
+    return staleLossQuery(api, () => api.respondInvalidJson('/api/tuning/status', 200));
+  },
+
+  /* Folder picker lists folders only. A directory that has files but no
+     subfolder is still selectable; its hint must not claim it is empty. */
+  async dataset_home_contract(api) {
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    const home = api.window._DATASET_BROWSE_START;
+    const old = api.$('datasetPathInput').value;
+    api.window.browseFolder('datasetPathInput');
+    await api.drain();
+    const first = api.queued('/api/browse-folder');
+    const firstPath = first.body.path;
+    await api.respond('/api/browse-folder', 200, {path: home, parent: null, entries: []});
+    const homeVisible = api.visible('browseHomeBtn');
+    api.window.closeBrowseModal();
+    const afterCancel = api.$('datasetPathInput').value;
+    api.window.browseFolder('datasetPathInput');
+    await api.drain();
+    await api.respond('/api/browse-folder', 200, {path: home, parent: null, entries: []});
+    api.window._loadBrowsePath(home + '/ds_home');
+    await api.drain();
+    await api.respond('/api/browse-folder', 200, {path: home + '/ds_home', parent: home, entries: []});
+    const homeButton = api.$('browseHomeBtn');
+    let homeRequest = null;
+    if (homeButton) {
+      homeButton.dispatch('click');
+      await api.drain();
+      homeRequest = api.queued('/api/browse-folder').body.path;
+      await api.respond('/api/browse-folder', 200, {path: home, parent: null, entries: []});
+    }
+    api.window._loadBrowsePath(home + '/ds_home');
+    await api.drain();
+    await api.respond('/api/browse-folder', 200, {path: home + '/ds_home', parent: home, entries: []});
+    api.$('browseSelectBtn').dispatch('click');
+    const afterSelect = api.$('datasetPathInput').value;
+    api.window.openDatasetRoot();
+    await api.drain();
+    const explicitRoot = api.queued('/api/browse-folder').body.path;
+    api.window.closeBrowseModal();
+    const afterRootCancel = api.$('datasetPathInput').value;
+    await api.respond('/api/browse-folder', 200, {path: explicitRoot, parent: null, entries: []});
+    api.setInput('trainingPathInput', '/old/training/result');
+    api.window.browseFolder('trainingPathInput');
+    await api.drain();
+    const trainingRequest = api.queued('/api/browse-folder').body.path;
+    return {home, old, firstPath, homeVisible, afterCancel, homeRequest,
+            afterSelect, explicitRoot, afterRootCancel, trainingRequest,
+            homeVisibleInTraining: api.visible('browseHomeBtn')};
+  },
+
+  async dataset_home_stale_response(api) {
+    api.fireDomReady(); await api.settle(pageHandler);
+    const home = api.window._DATASET_BROWSE_START;
+    api.window.browseFolder('datasetPathInput');await api.drain();
+    await api.respond('/api/browse-folder', 200, {path: home, parent: null, entries: []});
+    const button = api.$('browseHomeBtn');
+    if (!button) return {homeAvailable: false};
+    let resolveOld = null;
+    const realFetch = api.window.fetch;
+    api.window.fetch = function(url, opts) {
+      const body = JSON.parse(opts.body || '{}');
+      if (String(url) === '/api/browse-folder' && body.path === home + '/older') {
+        return new Promise((resolve) => { resolveOld = resolve; });
+      }
+      return realFetch(url, opts);
+    };
+    api.window._loadBrowsePath(home + '/older');await api.drain();
+    button.dispatch('click');await api.drain();
+    await api.respond('/api/browse-folder', 200, {path: home, parent: null, entries: []});
+    resolveOld({ok: true, status: 200, json: () => Promise.resolve(
+      {path: home + '/older', parent: home, entries: []})});
+    await api.drain();
+    return {homeAvailable: true, home, selected: api.$('browseModal').dataset.selectedPath,
+            displayed: api.text('browseModalPath')};
+  },
+
+  async dataset_home_fallback(api) {
+    api.fireDomReady(); await api.settle(pageHandler);
+    const old = api.$('datasetPathInput').value;
+    api.window.browseFolder('datasetPathInput');await api.drain();
+    return {old, requested: api.queued('/api/browse-folder').body.path,
+            homeVisible: api.visible('browseHomeBtn')};
+  },
+
+  async folder_browse_no_subfolders(api) {
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.setInput('datasetPathInput', 'E:/data/123');
+    api.window.browseFolder('datasetPathInput');
+    await api.drain();
+    const ask = api.queued('/api/browse-folder');
+    await api.respond('/api/browse-folder', 200, {
+      path: 'E:/data/123', parent: 'E:/data',
+      entries: [
+        { name: 'a.jpg', is_dir: false, path: 'E:/data/123/a.jpg' },
+        { name: 'labels.txt', is_dir: false, path: 'E:/data/123/labels.txt' },
+      ],
+      server_path: 'E:/data/123', truncated: false,
+    });
+    const fileRows = api.all.filter(
+      (el) => el.className === 'browse-item' &&
+        (String(el.textContent).indexOf('a.jpg') >= 0 ||
+         String(el.textContent).indexOf('labels.txt') >= 0)).length;
+    return {
+      browsePath: ask ? (ask.body && ask.body.path) : null,
+      bodyText: api.text('browseModalBody'),
+      selectDisabled: api.$('browseSelectBtn').disabled,
+      selectedPath: api.$('browseModal').dataset.selectedPath || null,
+      fileRows: fileRows,
+    };
+  },
+
+  /* B: the dataset page starts at the declared dataset root, offers the
+     registered datasets, and only fills a path that is really selectable. */
+  async dataset_quick_entry(api) {
+    const root = api.window._DATASET_BROWSE_ROOT;
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    const initialInput = api.$('datasetPathInput').value;
+    const options = Array.prototype.map.call(api.$('datasetQuickSelect').options,
+      (o) => ({ value: o.value, text: String(o.textContent).trim(),
+                disabled: !!o.disabled,
+                available: o.getAttribute('data-available') }));
+    api.setInput('datasetPathInput', '');
+    api.window.browseFolder('datasetPathInput');
+    await api.drain();
+    const browseRequest = api.queued('/api/browse-folder');
+    await api.respond('/api/browse-folder', 200,
+      { path: root, parent: null, entries: [] });
+    const available = options.find((o) => !o.disabled && o.value);
+    const unavailable = options.find((o) => o.disabled);
+    const select = api.$('datasetQuickSelect');
+    select.value = available ? available.value : '';
+    api.window.selectDatasetQuick(select);
+    await api.drain();
+    const afterSelect = api.$('datasetPathInput').value;
+    const message = api.text('datasetQuickMessage');
+    const requestsAfterSelect = api.requestLog.filter((u) => u.indexOf('/api/dataset/') >= 0);
+    return {
+      root: root,
+      initialInput: initialInput,
+      browsePath: browseRequest ? (browseRequest.body && browseRequest.body.path) : null,
+      options: options,
+      available: available || null,
+      unavailable: unavailable || null,
+      afterSelect: afterSelect,
+      message: message,
+      requestsAfterSelect: requestsAfterSelect,
+      currentText: api.text('datasetQuickCurrent'),
+    };
+  },
+
+  /* History: a visible PT entry and the same actions in the row context menu.
+     The menu closes on an outside click / Escape; keyboard Enter activates the
+     first item. Every action uses the indexed run identity, never a path. */
+  async history_result_actions(api) {
+    const runId = 'manual:00000000-0000-4000-8000-0000000000aa';
+    const item = {
+      run_id: runId, run_name: 'train5', source: 'manual',
+      status: 'completed', analysis_status: 'completed',
+      model_name: 'yolov8m.pt', task_type: 'detect',
+      metrics: { mAP50: 0.8, mAP50_95: 0.5, precision: 0.7, recall: 0.6 },
+      params: { model: 'yolov8m.pt', epochs: 100, batch: 16, imgsz: 640 },
+      finished_at: '2026-11-20T00:00:00Z',
+      artifact_availability: {
+        run_dir: { available: true, reason_code: null },
+        best_pt: { available: true, reason_code: null },
+      },
+    };
+    api.fireDomReady();
+    await api.settle((url) => {
+      if (url.indexOf('/api/experiments?') >= 0) {
+        return { status: 200, body: { items: [item], total: 1, limit: 25, offset: 0 } };
+      }
+      return pageHandler(url);
+    });
+    const body = api.$('historyBody');
+    const row = body.children.find((c) =>
+      c.className && c.className.indexOf('history-row') >= 0) || body.children[0];
+    function findMenu() {
+      const host = api.document.body;
+      return (host && host.children.find((c) => c.id === 'historyContextMenu')) || null;
+    }
+    function openMenu() {
+      row.dispatch('contextmenu', {
+        preventDefault() {}, stopPropagation() {}, clientX: 120, clientY: 60,
+        target: row,
+      });
+      return findMenu();
+    }
+    function openMenuByDelegation() {
+      api.$('historyBody').dispatch('contextmenu', {
+        preventDefault() {}, stopPropagation() {}, clientX: 10, clientY: 10,
+        target: row,
+      });
+      return findMenu();
+    }
+    const menu = openMenuByDelegation();
+    const labels = menu ? menu.children.map((c) => String(c.textContent)) : [];
+    api.document.dispatch('click', {
+      target: { closest: () => null }, preventDefault() {}, stopPropagation() {},
+    });
+    const closedByOutsideClick = findMenu() === null;
+
+    const menuEsc = openMenuByDelegation();
+    if (menuEsc) menuEsc.dispatch('keydown', { key: 'Escape', preventDefault() {} });
+    const closedByEscape = findMenu() === null;
+
+    const menuKeys = openMenuByDelegation();
+    if (menuKeys) {
+      menuKeys.dispatch('keydown', { key: 'Enter', preventDefault() {} });
+    }
+    await api.drain();
+    const ptStatusAfterEnter = api.queued('/best-pt-status');
+    await api.respond('/best-pt-status', 200, {
+      run_id: runId, run_name: 'train5', available: true, reason_code: null,
+      download_url: '/api/experiments/' + encodeURIComponent(runId) +
+        '/best-pt?run_name=train5',
+    });
+    const downloadAfterEnter = api.downloads.slice();
+
+    const ptButton = api.all.find((el) =>
+      el.tagName === 'BUTTON' && el.textContent === 'PT' &&
+      el.getAttribute('data-download-pt') !== null);
+    if (ptButton) {
+      api.$('historyBody').dispatch('click', {
+        target: ptButton, stopPropagation() {},
+      });
+    }
+    await api.respond('/best-pt-status', 200, {
+      run_id: runId, run_name: 'train5', available: false,
+      reason_code: 'BEST_PT_MISSING', download_url: null,
+    });
+    const alertsAfterMissingPt = api.alerts.slice();
+
+    const menuCopy = openMenuByDelegation();
+    if (menuCopy && menuCopy.children[2]) {
+      menuCopy.children[2].dispatch('click', { stopPropagation() {} });
+    }
+    await api.drain();
+    const locationAsk = api.queued('/run-location');
+    await api.respond('/run-location', 200, {
+      run_id: runId, run_name: 'train5',
+      container_path: '/opt/auto-tune/detect/train5',
+      server_path: '/srv/auto-tune/detect/train5',
+    });
+    return {
+      runIdInRow: row.getAttribute('data-run-id'),
+      labels: labels,
+      closedByOutsideClick: closedByOutsideClick,
+      closedByEscape: closedByEscape,
+      ptStatusAsked: !!ptStatusAfterEnter,
+      downloadAfterEnter: downloadAfterEnter,
+      ptButtonVisible: !!ptButton,
+      alertsAfterMissingPt: alertsAfterMissingPt,
+      locationAsked: !!locationAsk,
+      clipboard: api.clipboardWrites.slice(),
+    };
+  },
+
+  /* Dataset page: snapshot location is shown with both spellings, copy works,
+     and browsing is a read-only web listing (never a shell call). */
+  async snapshot_location_entry(api) {
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    const copyButtons = api.all.filter((el) =>
+      el.getAttribute && el.getAttribute('data-copy-text'));
+    const serverCopy = copyButtons.find((el) =>
+      String(el.getAttribute('data-copy-text')).indexOf('/srv/') === 0);
+    if (serverCopy) serverCopy.dispatch('click', {});
+    const browseButton = api.$('snapshotBrowseBtn');
+    if (browseButton) browseButton.dispatch('click', {});
+    await api.drain();
+    const filesAsk = api.queued('/files');
+    const snapshotId = 'a'.repeat(64);
+    await api.respond('/files', 200, {
+      snapshot_id: snapshotId, path: '',
+      entries: [
+        { name: 'data.yaml', type: 'file', size: 42, path: 'data.yaml' },
+        { name: 'images', type: 'dir', size: null, path: 'images' },
+      ],
+      truncated: false,
+      location: { container_path: '/opt/auto-tune/log/dataset_snapshots/' + snapshotId,
+                  server_path: '/srv/auto-tune/log/dataset_snapshots/' + snapshotId },
+    });
+    return {
+      copyButtons: copyButtons.length,
+      clipboard: api.clipboardWrites.slice(),
+      filesAsked: !!filesAsk,
+      modalVisible: api.visible('artifactBrowserModal'),
+      browserText: api.text('artifactBrowserBody'),
+      locationText: api.text('snapshotLocation'),
+      browserServerText: api.text('artifactBrowserServer'),
+      browserPathText: api.text('artifactBrowserPath'),
+    };
+  },
+
+  /* Ordinary training: the configured model_id is bound after the async
+     controlled-library list, an explicit user choice survives refresh/reopen,
+     a late response never overwrites a newer choice, and a missing configured
+     weight stays visibly unavailable. */
+  async training_default_model(api) {
+    const models = modelLibraryPayload();
+    async function openModalAndDefaults(defaultsBody) {
+      api.window.showTrainModal();
+      await api.drain();
+      await api.respond('/api/models', 200, models);
+      await api.drain();
+      const asked = api.queued('/api/training/defaults');
+      if (asked) {
+        await api.respond('/api/training/defaults', 200,
+                           defaultsBody || trainingDefaultsPayload());
+      }
+      return asked;
+    }
+
+    api.fireDomReady();
+    await api.settle(pageHandler);
+
+    await openModalAndDefaults();
+    const boundValue = String(api.$('trainModelSelect').value || '');
+    const boundHint = api.text('trainModelHint');
+    const epochs = String(api.$('trainEpochs').value || '');
+    const imgsz = String(api.$('trainImgsz').value || '');
+    const batch = String(api.$('trainBatch').value || '');
+
+    // the operator chooses another weight; a list refresh must keep it
+    api.setInput('trainModelSelect', MODEL_ID_LEGACY);
+    api.window.showTrainModal();
+    await api.drain();
+    await api.respond('/api/models', 200, models);
+    await api.drain();
+    if (api.queued('/api/training/defaults')) {
+      await api.respond('/api/training/defaults', 200, trainingDefaultsPayload());
+    }
+    const afterRefresh = String(api.$('trainModelSelect').value || '');
+
+    // reopening must not silently rewrite an explicit choice either
+    api.window.hideTrainModal();
+    api.window.showTrainModal();
+    await api.drain();
+    await api.respond('/api/models', 200, models);
+    await api.drain();
+    if (api.queued('/api/training/defaults')) {
+      await api.respond('/api/training/defaults', 200, trainingDefaultsPayload());
+    }
+    const afterReopen = String(api.$('trainModelSelect').value || '');
+
+    // a late default response arrives after the operator picked a weight
+    api.setInput('trainModelSelect', '');
+    api.window.hideTrainModal();
+    api.window.showTrainModal();
+    await api.drain();
+    await api.respond('/api/models', 200, models);
+    await api.drain();
+    const lateAsk = api.queued('/api/training/defaults');
+    api.setInput('trainModelSelect', MODEL_ID_LEGACY);
+    await api.respond('/api/training/defaults', 200, trainingDefaultsPayload());
+    const afterLate = String(api.$('trainModelSelect').value || '');
+
+    // configured weight missing: explicit unavailable, never an n substitute
+    api.setInput('trainModelSelect', '');
+    api.window.hideTrainModal();
+    api.window.showTrainModal();
+    await api.drain();
+    await api.respond('/api/models', 200, models);
+    await api.drain();
+    await api.respond('/api/training/defaults', 200, {
+      model: { model_id: null, name: null, available: false,
+               reason_code: 'MODEL_MISSING', source: null },
+    });
+    const missingValue = String(api.$('trainModelSelect').value || '');
+    const missingHint = api.text('trainModelHint');
+
+    // submit the bound identity: body.model_id === the displayed selection
+    api.setInput('trainModelSelect', '');
+    api.window.hideTrainModal();
+    await openModalAndDefaults();
+    api.setInput('trainDataYaml', '/data/datasets/demo/data.yaml');
+    api.window.startTraining();
+    await api.drain();
+    const startAsk = api.queued('/api/training/start');
+    const submitDisplayed = String(api.$('trainModelSelect').value || '');
+    return {
+      boundValue: boundValue,
+      boundHint: boundHint,
+      epochs: epochs,
+      imgsz: imgsz,
+      batch: batch,
+      afterRefresh: afterRefresh,
+      afterReopen: afterReopen,
+      lateAsked: !!lateAsk,
+      afterLate: afterLate,
+      missingValue: missingValue,
+      missingHint: missingHint,
+      submitModelId: startAsk && startAsk.body ? startAsk.body.model_id : null,
+      submitDisplayed: submitDisplayed,
+    };
+  },
+
+  /* Dataset analysis success always lands on the dataset report scene, no
+     matter which URL the operator entered from. */
+  /* LLM 调优必须显式确认继承条件；未勾选不发起 /tuning/start。 */
+  async llm_condition_required(api) {
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    const select = api.$('tuningModeSelect');
+    select.value = 'keep_params';
+    api.window.onTuningModeChange('keep_params');
+    await api.drain();
+    const confirm = api.$('llmConditionConfirm');
+    if (confirm) confirm.checked = false;
+    api.$('startTuningBtn').dispatch('click');
+    await api.drain();
+    return {
+      queued: api.pending().some((u) => u.indexOf('/tuning/start') >= 0),
+      status: api.text('tuningStatus'),
+    };
+  },
+
+  async dataset_analyze_navigation(api) {
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.setInput('datasetPathInput', '/data/datasets/demo');
+    api.window.analyzeDatasetFolder();
+    await api.drain();
+    const asked = api.queued('/api/dataset/analyze-folder');
+    await api.respond('/api/dataset/analyze-folder', 200, { status: 'success' });
+    await api.flushTimeouts();
+    return {
+      asked: !!asked,
+      href: api.window.location.href,
+      status: api.text('uploadStatus'),
+    };
+  },
+
+  async dataset_analyze_failure(api) {
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.setInput('datasetPathInput', '/data/datasets/missing');
+    api.window.analyzeDatasetFolder();
+    await api.drain();
+    await api.respond('/api/dataset/analyze-folder', 200,
+                      { status: 'error', error: 'bad folder', error_code: 'X' });
+    await api.flushTimeouts();
+    return {
+      href: api.window.location.href,
+      status: api.text('uploadStatus'),
+      buttonDisabled: !!api.$('datasetAnalyzeBtn').disabled,
+    };
+  },
+
+  async snapshot_navigation(api) {
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.setInput('splitRatio', '0.2');
+    api.setInput('splitSeed', '42');
+    api.window.splitDataset();
+    await api.drain();
+    await api.respond('/api/dataset/split', 200,
+                      { status: 'success', train_count: 3, val_count: 1,
+                        reused: false });
+    await api.flushTimeouts();
+    return {
+      href: api.window.location.href,
+      status: api.text('splitStatus'),
+    };
+  },
+
+  async snapshot_navigation_failure(api) {
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.setInput('splitRatio', '0.2');
+    api.setInput('splitSeed', '42');
+    api.window.splitDataset();
+    await api.drain();
+    await api.respond('/api/dataset/split', 400,
+                      { status: 'error', error: 'conflict' });
+    await api.flushTimeouts();
+    return {
+      href: api.window.location.href,
+      status: api.text('splitStatus'),
+      buttonDisabled: !!api.$('splitBtn').disabled,
+    };
+  },
+
+  /* Training-result analysis keeps its in-place summary instead of reloading
+     away from it. */
+  async training_analysis_stays(api) {
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.setInput('trainingPathInput', '/opt/auto-tune/detect/train1');
+    api.window.analyzeTrainingFolder();
+    await api.drain();
+    await api.respond('/api/training/analyze-folder', 200, {
+      status: 'success',
+      summary: { total_runs: 1, run_name: 'train1', best_mAP50: 0.5,
+                 avg_mAP50: 0.5, runs_with_issues: 0, common_issues: [] },
+    });
+    await api.flushTimeouts();
+    return {
+      href: api.window.location.href,
+      resultVisible: api.visible('trainingAnalysisResult'),
+      status: api.text('trainingUploadStatus'),
+    };
+  },
+
+  /* 分析结果里的合法零指标必须显示 0，不能因 `|| '-'` 变成缺失；真正的缺值
+     才显示“—”。 */
+  async training_analysis_zero_metric(api) {
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    const readRows = () => {
+      const content = api.$('trainingAnalysisContent');
+      const table = content && content.children.find((c) => c.tagName === 'TABLE');
+      if (!table) return [];
+      return table.children
+        .filter((r) => r.tagName === 'TR')
+        .map((r) => r.children.map((td) => String(td.textContent)));
+    };
+    api.setInput('trainingPathInput', '/opt/auto-tune/detect/train1');
+    api.window.analyzeTrainingFolder();
+    await api.drain();
+    await api.respond('/api/training/analyze-folder', 200, {
+      status: 'success',
+      summary: { total_runs: 1, run_name: 'train1', best_mAP50: 0, avg_mAP50: 0,
+                 runs_with_issues: 0, epochs: 10, best_epoch: 5, common_issues: [] },
+    });
+    await api.flushTimeouts();
+    const zero = readRows();
+    // 缺值响应：best/avg 明确缺失时必须显示“—”
+    api.window.analyzeTrainingFolder();
+    await api.drain();
+    await api.respond('/api/training/analyze-folder', 200, {
+      status: 'success',
+      summary: { total_runs: 1, run_name: 'train1', best_mAP50: null,
+                 avg_mAP50: null, runs_with_issues: null, epochs: 10,
+                 best_epoch: 5, common_issues: [] },
+    });
+    await api.flushTimeouts();
+    return { zero: zero, missing: readRows() };
+  },
+
+  /* Without AUTO_TUNE_PATH_MAPPINGS the copy action is disabled with a stable
+     reason; the controlled read-only browser still works and shows the
+     container path only as auxiliary information. */
+  async history_actions_without_server_mapping(api) {
+    const runId = 'manual:00000000-0000-4000-8000-0000000000cc';
+    const item = {
+      run_id: runId, run_name: 'train7', source: 'manual',
+      status: 'completed', analysis_status: 'completed',
+      model_name: 'yolov8m.pt', task_type: 'detect',
+      metrics: { mAP50: 0.7 },
+      params: { model: 'yolov8m.pt', epochs: 100 },
+      finished_at: '2026-11-20T00:00:00Z',
+      artifact_availability: {
+        run_dir: { available: true, reason_code: null },
+        best_pt: { available: false, reason_code: 'BEST_PT_MISSING' },
+      },
+    };
+    api.fireDomReady();
+    // The harness's minimal DOM has no id selector, so the page's own
+    // DOMContentLoaded hook cannot see #page4; the filter entry is the same
+    // production function the history page uses for its rows.
+    api.window.filterHistory();
+    await api.settle((url) => {
+      if (url.indexOf('/api/experiments?') >= 0) {
+        return { status: 200, body: { items: [item], total: 1, limit: 25, offset: 0 } };
+      }
+      return pageHandler(url);
+    });
+    function findMenu() {
+      const host = api.document.body;
+      return (host && host.children.find((c) => c.id === 'historyContextMenu')) || null;
+    }
+    function openMenu() {
+      api.$('historyBody').dispatch('contextmenu', {
+        preventDefault() {}, stopPropagation() {}, clientX: 10, clientY: 10,
+        target: api.$('historyBody').children[0],
+      });
+      return findMenu();
+    }
+
+    // Copy from the context menu: no server path -> explanation, no clipboard
+    const menuCopy = openMenu();
+    if (menuCopy && menuCopy.children[2]) {
+      menuCopy.children[2].dispatch('click', { stopPropagation() {} });
+    }
+    await api.drain();
+    await api.respond('/run-location', 200, {
+      run_id: runId, run_name: 'train7',
+      container_path: '/opt/auto-tune/detect/train7', server_path: null,
+    });
+    const clipboardAfterCopy = api.clipboardWrites.slice();
+    const alertsAfterCopy = api.alerts.slice();
+
+    // Browse from the same menu still opens the controlled listing
+    const menuBrowse = openMenu();
+    if (menuBrowse && menuBrowse.children[1]) {
+      menuBrowse.children[1].dispatch('click', { stopPropagation() {} });
+    }
+    await api.drain();
+    const browseAsk = api.queued('/run-files');
+    await api.respond('/run-files', 200, {
+      run_id: runId, run_name: 'train7', path: '',
+      entries: [{ name: 'weights', type: 'dir', size: null, path: 'weights' },
+                { name: 'results.csv', type: 'file', size: 10, path: 'results.csv' }],
+      truncated: false,
+      location: { container_path: '/opt/auto-tune/detect/train7', server_path: null },
+    });
+
+    // The visible button and the context menu open the same target
+    const visibleBrowse = api.all.find((el) =>
+      el.tagName === 'BUTTON' &&
+      el.getAttribute('data-browse-results') !== null &&
+      el.getAttribute('data-run-id') === runId);
+    const browserServerText = api.text('artifactBrowserServer');
+    const browserPathText = api.text('artifactBrowserPath');
+    const browserCopy = api.$('artifactBrowserCopy');
+    const browserCopyDisabled = !!(browserCopy && browserCopy.disabled);
+    api.window.closeArtifactBrowser();
+    if (visibleBrowse) visibleBrowse.dispatch('click', { stopPropagation() {} });
+    else api.window.openRunBrowser(runId, 'train7');
+    await api.drain();
+    const secondBrowseAsk = api.queued('/run-files');
+    await api.respond('/run-files', 200, {
+      run_id: runId, run_name: 'train7', path: '',
+      entries: [{ name: 'weights', type: 'dir', size: null, path: 'weights' }],
+      truncated: false,
+      location: { container_path: '/opt/auto-tune/detect/train7', server_path: null },
+    });
+
+    // A different task must not reuse the previous browser target
+    api.window.closeArtifactBrowser();
+    api.window.openRunBrowser('manual:00000000-0000-4000-8000-0000000000dd', 'train8');
+    await api.drain();
+    const thirdBrowseAsk = api.queued('/run-files');
+
+    return {
+      clipboardAfterCopy: clipboardAfterCopy,
+      alertsAfterCopy: alertsAfterCopy,
+      browseUrl: browseAsk ? browseAsk.url : null,
+      secondBrowseUrl: secondBrowseAsk ? secondBrowseAsk.url : null,
+      thirdBrowseUrl: thirdBrowseAsk ? thirdBrowseAsk.url : null,
+      visibleBrowsePresent: !!visibleBrowse,
+      browserServerText: browserServerText,
+      browserPathText: browserPathText,
+      browserCopyDisabled: browserCopyDisabled,
+    };
+  },
+
+  /* History detail modal exposes the same identity-bound result actions as the
+     row and its context menu. */
+  async history_detail_result_actions(api) {
+    const runId = 'manual:00000000-0000-4000-8000-0000000000ee';
+    api.fireDomReady();
+    await api.settle(pageHandler);
+    api.window.showExperimentDetail(runId);
+    await api.drain();
+    await api.respond('/api/experiments/' + encodeURIComponent(runId), 200, {
+      run_id: runId, run_name: 'trainA', source: 'manual', status: 'completed',
+      params: {}, metrics: {}, artifacts: [], dataset: null,
+    });
+    const browseBtn = api.all.find((el) =>
+      el.tagName === 'BUTTON' &&
+      el.getAttribute('data-browse-results') !== null &&
+      el.getAttribute('data-run-id') === runId);
+    if (browseBtn) browseBtn.dispatch('click', {});
+    await api.drain();
+    const browseAsk = api.queued('/run-files');
+    return {
+      browsePresent: !!browseBtn,
+      browseUrl: browseAsk ? browseAsk.url : null,
+      modalVisible: api.visible('expDetailModal'),
+    };
+  },
+
+  /* LLM best-iteration card: the download URL and the result-directory entry
+     both carry the current run identity (run_id + best_train_name). */
+  async llm_best_pt_identity(api) {
+    const llmRun = 'tuning:dddddddd-4444-4444-8444-444444444444';
+    const state = { running: false, run_id: llmRun, run_kind: 'tuning',
+                    status: 'completed', phase: 'terminal',
+                    last_event: { seq: 9, type: 'tuning_terminal',
+                                  at: '2026-11-20T00:00:00Z', message: '调优完成' },
+                    terminal_reason: '调优完成', run_name: null,
+                    updated_at: '2026-11-20T00:00:00Z' };
+    api.window.localStorage.setItem('autoTune.selectedMode', 'full');
+    api.window.localStorage.setItem('autoTune.lastTuningRunId', llmRun);
+    api.fireDomReady();
+    await api.settleExceptStream((url) => {
+      if (url.indexOf('/api/tuning/status') >= 0) return { status: 200, body: state };
+      return pageHandler(url);
+    });
+    const rec = api.respondStream((url) => url.indexOf('/api/runs/') >= 0, [
+      sse({ status: 'completed', run_id: llmRun, event_seq: 10,
+            message: '调优完成',
+            result: { best_iteration: 1, best_train_name: 'train9',
+                      best_metrics: { mAP50: 0.4 }, eval_mode: 'quick',
+                      final_summary_status: 'generated', llm_summary_status: 'ok' } }),
+    ]);
+    await rec;
+    await api.respond('/best-pt-status', 200, {
+      run_id: llmRun, run_name: 'train9', available: true, reason_code: null,
+      download_url: '/api/experiments/' + encodeURIComponent(llmRun) +
+        '/best-pt?run_name=train9',
+    });
+    await api.flushTimeouts();
+    const ptBtn = api.$('llmBestPtBtn');
+    const browseBtn = api.$('llmBestBrowseBtn');
+    if (ptBtn) ptBtn.dispatch('click', {});
+    const downloads = api.downloads.slice();
+    if (browseBtn) browseBtn.dispatch('click', {});
+    await api.drain();
+    const browseAsk = api.queued('/run-files');
+    return {
+      ptEnabled: !!(ptBtn && !ptBtn.disabled),
+      browseEnabled: !!(browseBtn && !browseBtn.disabled),
+      downloads: downloads,
+      browseUrl: browseAsk ? browseAsk.url : null,
+    };
+  },
 };
 
 // Scenarios that drive the whole page must be given a *rendered* single_page.html
@@ -4644,9 +7128,90 @@ for (const name of ['mode_submission', 'weight_library_ui', 'weight_upload',
                     'hpo_formal_monitor_convergence', 'hpo_formal_monitor_failure',
                     'hpo_formal_polling_after_accept',
                     'hpo_formal_polling_coalesces_inflight_tick',
-                    'hpo_formal_polling_switch_study']) {
+                    'hpo_formal_polling_switch_study',
+                    'llm_scene_tab_roundtrip', 'llm_scene_hpo_roundtrip',
+                    'llm_refresh_recovery', 'llm_best_pt_missing',
+                    'llm_recovery_terminal_without_report',
+                    'llm_recovery_invalid', 'llm_recovery_server_wins',
+                    'llm_recovery_completed_without_storage',
+                    'llm_recovery_stale_storage_adopts_server_result',
+                    'llm_recovery_background_completes_without_storage',
+                    'llm_recovery_late_status_cannot_override_new_task',
+                    'llm_stop_uses_server_terminal',
+                    'llm_stop_post_500_keeps_monitoring',
+                    'llm_stop_status_500_keeps_monitoring',
+                    'llm_stop_network_failure_keeps_monitoring',
+                    'llm_stop_running_reattaches_when_needed',
+                    'llm_late_stop_response_does_not_override_new_task',
+                    'llm_new_task_clears_old_result',
+                    'llm_rejected_start_keeps_old_result',
+                    'llm_rejected_start_keeps_running_monitor',
+                    'llm_recovery_switches_result_ownership',
+                    'llm_stop_failure_then_delayed_eof',
+                    'llm_stop_failure_then_delayed_network_error',
+                    'llm_stop_success_running_then_stream_eof',
+                    'llm_stale_loss_query_network_failure',
+                    'llm_stale_loss_query_http_500',
+                    'llm_stale_loss_query_invalid_json',
+                    'folder_browse_no_subfolders',
+                    'dataset_quick_entry', 'history_result_actions',
+                    'snapshot_location_entry', 'training_default_model',
+                    'llm_condition_required',
+                    'dataset_analyze_navigation', 'dataset_analyze_failure',
+                    'snapshot_navigation', 'snapshot_navigation_failure',
+                    'training_analysis_stays', 'training_analysis_zero_metric',
+                    'history_actions_without_server_mapping',
+                    'history_detail_result_actions',
+                    'llm_best_pt_identity',
+                    'verification_takeover', 'verification_cancel',
+                    'verification_start_failure', 'verification_refresh_reconnect',
+                    'verification_stop_targets_run',
+                    'verification_late_success_study_switch',
+                    'verification_late_http_error_study_switch',
+                    'verification_late_network_error_study_switch',
+                    'verification_late_eof_study_switch',
+                    'verification_late_invalid_json_study_switch',
+                    'verification_late_after_roundtrip',
+                    'verification_late_after_mode_leave',
+                    'verification_late_after_formal_view',
+                    'verification_new_request_replaces_old',
+                    'verification_cancel_rejection_is_handled']) {
   SCENARIOS[name].needsPage = true;
 }
+
+async function captureSubmittedRatio(api, kind, ratio) {
+  if (kind === 'hpo') {
+    await bootstrap(api);
+    api.setInput('hpoBudget', '5');
+    api.setInput('hpoEpochs', '20');
+    api.setInput('hpoTrainRatio', String(ratio));
+    api.setInput('llmTrainRatio', '80');
+    api.window.hpoCreateAndStart();
+    await api.drain();
+    const asked = api.queued((url) => url === '/api/hpo/studies');
+    return { displayed: api.$('hpoTrainRatio').value,
+             request: asked ? asked.body : null };
+  }
+  api.fireDomReady();
+  await api.settle(pageHandler);
+  api.setInput('tuningModeSelect', 'full');
+  api.window.onTuningModeChange('full');
+  await api.settle(pageHandler);
+  api.setInput('hpoTrainRatio', '80');
+  api.setInput('llmTrainRatio', String(ratio));
+  api.$('llmTrainRatio').dispatch('input');
+  await api.drain();
+  api.$('llmConditionConfirm').checked = true;
+  api.$('startTuningBtn').dispatch('click');
+  await api.drain();
+  const asked = api.queued((url) => url === '/tuning/start');
+  return { displayed: api.$('llmTrainRatio').value,
+           request: asked ? asked.body : null };
+}
+
+for (const ratio of [20, 37, 100]) SCENARIOS['ratio_llm_' + ratio].needsPage = true;
+for (const name of ['dataset_home_contract', 'dataset_home_stale_response',
+                    'dataset_home_fallback']) SCENARIOS[name].needsPage = true;
 
 async function main() {
   const scenario = process.argv[2];

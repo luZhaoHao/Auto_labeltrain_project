@@ -442,8 +442,9 @@ def test_status_payload_describes_search_config_without_llm_content(stack):
     assert space["parameters"]["warmup_epochs"]["kind"] == "int"
     # fixed conditions are clearly separated from the searched ones
     assert set(space["fixed"]) == {"epochs", "batch", "imgsz", "device", "seed",
-                                   "snapshot", "model"}
-    assert space["fixed"]["epochs"] == 30
+                                   "snapshot", "model", "train_ratio_percent",
+                                   "dataset_scope"}
+    assert space["fixed"]["epochs"] == 25
     # never an LLM rationale / suggestion / diagnosis
     for token in ("rationale", "diagnosis", "suggestion", "reason", "llm"):
         assert token not in json.dumps(space).lower()
@@ -573,13 +574,13 @@ def test_defaults_pick_the_legal_local_weight_and_never_a_search_best(
     assert "train1" not in json.dumps(payload)   # 绝不自动选搜索产物 best.pt
 
 
-def test_defaults_fall_back_to_existing_yolov8n_only_when_unconfigured(
+def test_defaults_fall_back_to_the_authoritative_yolov8m_only_when_unconfigured(
         tmp_path, monkeypatch):
     project = tmp_path / "project"
     project.mkdir()
-    (project / "yolov8n.pt").write_bytes(b"weights")
+    (project / "yolov8m.pt").write_bytes(b"weights")
     payload = _defaults(monkeypatch, tmp_path, config={}, cwd=project)
-    assert payload["model"]["source"] == "fallback:yolov8n.pt"
+    assert payload["model"]["source"] == "fallback:yolov8m.pt"
     assert payload["model"]["available"] is True
 
     # 未配置且本地没有 → 明确要求一次必要选择，绝不猜测
@@ -723,8 +724,8 @@ def test_defaults_search_conditions_prefer_the_current_training_config(
         "training": {"batch": 8, "imgsz": 512, "default_epochs": 7}})
     search = payload["search"]
     assert search["sampler"] == "tpe"         # 算法默认 TPE
-    assert search["budget"] == 10             # 搜索预算默认 10
-    assert search["epochs"] == 30             # 每 Trial 默认 30 轮
+    assert search["budget"] == 5              # 新研究搜索预算默认 5
+    assert search["epochs"] == 25             # 每 Trial 默认 25 轮
     assert search["seed"] == 42
     assert search["timeout_seconds"] == 3600
     assert search["batch"] == 8 and search["imgsz"] == 512
@@ -1189,13 +1190,18 @@ def _region(html, element_id):
     return html[open_at:idx]
 
 
-def test_formal_training_form_only_allows_epochs():
-    """第四轮：正式训练只允许调整轮数；batch/imgsz/device 与搜索阶段冻结一致。"""
+def test_formal_training_form_allows_the_approved_conditions():
+    """已批准切换契约：正式训练可确认模型/尺寸/batch/轮数；device 仍冻结。"""
     region = _region(_TEMPLATE, "hpoFormalForm")
     ids = re.findall(r'<input[^>]*id="([^"]+)"', region)
-    assert ids == ["hpoFormalEpochs"]
-    for removed in ("hpoFormalBatch", "hpoFormalImgsz", "hpoFormalDevice"):
-        assert 'id="' + removed + '"' not in _TEMPLATE
+    for expected in ("hpoFormalImgsz", "hpoFormalBatch", "hpoFormalEpochs",
+                     "hpoFormalConfirm"):
+        assert expected in ids, expected
+    assert 'id="hpoFormalModel"' in region
+    assert re.search(r'<input[^>]*type="checkbox"[^>]*id="hpoFormalConfirm"',
+                     region)
+    # 设备不提供编辑入口：仍取研究的权威执行条件
+    assert 'id="hpoFormalDevice"' not in _TEMPLATE
     # the six search parameters can never be edited here
     for key in ("optimizer", "lr0", "lrf", "momentum", "weight_decay",
                 "warmup_epochs"):
@@ -1204,17 +1210,15 @@ def test_formal_training_form_only_allows_epochs():
 
 
 def test_formal_training_defaults_come_from_the_server_not_the_study():
-    """正式训练默认轮数取服务端权威默认，绝不沿用研究的 1epoch。"""
+    """正式训练默认目标由服务端给出（m/640/16/100），不沿用研究的 1epoch。"""
     script = _js()
     defaults = script.split("function applyDefaults", 1)[1].split("\n  }", 1)[0]
-    assert "'hpoFormalEpochs'" in defaults
-    assert "formal." in defaults
-    # 其余三项条件不是输入框，而是当前研究的权威执行条件
-    assert "'hpoFormalBatch'" not in defaults
-    # 折叠区展示的是服务端默认，而不是把研究冻结值写进输入框
-    notes = script.split("function applyFormalNotes", 1)[1].split("\n  }", 1)[0]
-    for field in ("epochs", "batch", "imgsz", "device"):
-        assert ".value" not in notes, field
+    for field in ("hpoFormalEpochs", "hpoFormalImgsz", "hpoFormalBatch"):
+        assert "'" + field + "'" in defaults, field
+    assert "payload.formal_target" in defaults
+    # 模型默认由受控列表同名权重选中，用户手动选择后刷新不得覆盖
+    assert "applyFormalModelDefault" in script
+    assert "state.formalModelTouched" in script
     # 默认只应用一次，轮询/切换不覆盖用户后续输入
     assert "state.defaultsApplied" in script
 

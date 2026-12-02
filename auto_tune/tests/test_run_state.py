@@ -19,6 +19,7 @@ from auto_tune.modules.run_state.service import (
     project_public_state,
     read_run_state,
     update_run_state,
+    with_terminal,
     write_run_state,
 )
 
@@ -207,6 +208,58 @@ def test_project_public_state_running_shape(tmp_path):
     assert public["last_event"]["seq"] == 0
     assert public["terminal_reason"] is None
     assert public["run_name"] == "train1"
+
+
+def test_terminal_result_is_persisted_and_projected(tmp_path):
+    """A completed run's public-safe result survives a state-file round trip so a
+    page with no controller (restart/eviction/new browser) can restore the card."""
+    path = tmp_path / "tuning_running.json"
+    state = new_run_state("tuning")
+    result = {
+        "best_iteration": 2,
+        "best_train_name": "autotune_abc_iter02",
+        "best_metrics": {"mAP50": 0.62, "mAP50_95": 0.41},
+        "best_score": 0.55,
+        "eval_mode": "comprehensive",
+    }
+    state = with_terminal(
+        state, status="completed", event_type="tuning_terminal",
+        message="调优完成", seq=7, result=result,
+    )
+    write_run_state(path, state)
+
+    loaded = read_run_state(path, run_kind="tuning")
+    assert loaded is not None
+    assert loaded.status == "completed"
+    assert loaded.result == result
+    public = project_public_state(loaded)
+    assert public["result"] == result
+
+
+def test_non_mapping_persisted_result_is_ignored(tmp_path):
+    """A corrupt/manual result value must never leak a non-dict into clients."""
+    path = tmp_path / "tuning_running.json"
+    state = new_run_state("tuning")
+    state = with_terminal(
+        state, status="completed", event_type="tuning_terminal",
+        message="调优完成", seq=1,
+    )
+    write_run_state(path, state)
+    raw = json.loads(path.read_text(encoding="utf-8"))
+    raw["result"] = "not-a-mapping"
+    path.write_text(json.dumps(raw), encoding="utf-8")
+
+    loaded = read_run_state(path, run_kind="tuning")
+    assert loaded is not None
+    assert loaded.result is None
+    assert project_public_state(loaded)["result"] is None
+
+
+def test_running_state_has_no_result(tmp_path):
+    path = tmp_path / "training_running.json"
+    state = new_run_state("manual", run_name="train1")
+    state = update_run_state(path, state, status="running", phase="training")
+    assert project_public_state(state)["result"] is None
 
 
 def test_legacy_and_corrupt_projection_has_stable_updated_at(tmp_path):

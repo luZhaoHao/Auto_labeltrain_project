@@ -122,8 +122,8 @@ def detect_issues(run_data: dict, config: dict) -> list[dict]:
     # Early stopping
     early_stop = curve_analysis.get("early_stopping", None)
     if early_stop is None:
-        from .curve_analysis import detect_early_stopping
-        early_stop = detect_early_stopping(results, config)
+        from .curve_analysis import early_stopping_for_run
+        early_stop = early_stopping_for_run(run_data, config)
 
     if _check_early_stop_too_soon(early_stop):
         issues.append({"type": "early_stop_too_soon", "severity": "medium",

@@ -1,4 +1,18 @@
 <!DOCTYPE html>
+{% set dataset_analysis_error = dataset.get('error') if dataset is mapping else none %}
+{% set dataset_analysis_audit = dataset.get('label_audit') if dataset is mapping else none %}
+{% if dataset_analysis_error %}{% set dataset = none %}{% endif %}
+{# 报告消费边界：不完整/损坏成功的报告按“不可用”处理，绝不伪造质量分或让
+   任一 SPA 页面因缺字段 500。可用报告必须有模板实际消费的全部区段。 #}
+{% set dataset_analysis_unavailable = false %}
+{% if dataset is mapping and not (
+      dataset.label_coverage is mapping and dataset.image_quality is mapping
+      and dataset.bbox_analysis is mapping and dataset.class_balance is mapping
+      and dataset.summary is mapping
+      and dataset.summary.get('dataset_quality_score') is number) %}
+  {% set dataset_analysis_unavailable = true %}
+  {% set dataset = none %}
+{% endif %}
 <html lang="zh-CN">
 <head>
 <meta charset="UTF-8">
@@ -386,11 +400,11 @@
           <svg viewBox="0 0 24 24" style="width:18px; height:18px; stroke:var(--primary); stroke-width:2; fill:none;" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
         </div>
         <div style="flex:1;">
-          <div id="projNameDisplay" style="font-weight:600; font-size:14px;">{{ project.get("name", _("Current Project")) if project else _("Current Project") }}</div>
-          <div id="projDescDisplay" style="font-size:12px; color:var(--text-secondary);">{{ project.get("description", "YOLOv8 detection project") if project else "YOLOv8 " + _("detection project") }}</div>
+          <div id="projNameDisplay" style="font-weight:600; font-size:14px;">{{ (project.get("name", _("Current Project")) if project else _("Current Project"))|e }}</div>
+          <div id="projDescDisplay" style="font-size:12px; color:var(--text-secondary);">{{ (project.get("description", "YOLOv8 detection project") if project else "YOLOv8 " + _("detection project"))|e }}</div>
           <div id="projNameEdit" style="display:none;">
-            <input id="projNameInput" value="{{ project.get("name", "") if project else "" }}" placeholder="{{ _("Project Name") }}" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px; font-size:14px; margin-bottom:4px;">
-            <input id="projDescInput" value="{{ project.get("description", "") if project else "" }}" placeholder="{{ _("Description") }}" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px; font-size:12px;">
+            <input id="projNameInput" value="{{ (project.get("name", "") if project else "")|e }}" placeholder="{{ _("Project Name") }}" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px; font-size:14px; margin-bottom:4px;">
+            <input id="projDescInput" value="{{ (project.get("description", "") if project else "")|e }}" placeholder="{{ _("Description") }}" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px; font-size:12px;">
           </div>
         </div>
         <button id="editProjBtn" class="btn btn-sm btn-outline" onclick="toggleProjectEdit()">{{ _("Edit") }}</button>
@@ -402,11 +416,11 @@
       <table>
         {% for key, label in [("detection_target", _("Detection Target")), ("data_type", _("Data Type"))] %}
         {% if project.get(key) %}
-        <tr><td style="width:120px;">{{ label }}</td><td>{{ project[key] }}</td></tr>
+        <tr><td style="width:120px;">{{ label }}</td><td>{{ project[key]|e }}</td></tr>
         {% endif %}
         {% endfor %}
         {% if project.get("description") %}
-        <tr><td style="width:120px;">{{ _("Description") }}</td><td>{{ project["description"] }}</td></tr>
+        <tr><td style="width:120px;">{{ _("Description") }}</td><td>{{ project["description"]|e }}</td></tr>
         {% endif %}
       </table>
       </div>
@@ -415,11 +429,11 @@
       {% endif %}
       <div id="projEditTable" style="display:none;">
         <table>
-          <tr><td style="width:120px;">{{ _("Detection Target") }}</td><td><input id="projTargetInput" value="{{ project.get("detection_target", "") if project else "" }}" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px;"></td></tr>
-          <tr><td>{{ _("Data Type") }}</td><td><input id="projDataTypeInput" value="{{ project.get("data_type", "") if project else "" }}" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px;"></td></tr>
-          <tr><td>{{ _("Description") }}</td><td><textarea id="projDescTableInput" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px; min-height:50px; font-family:inherit; font-size:13px;">{{ project.get("description", "") if project else "" }}</textarea></td></tr>
-          <tr><td>data.yaml {{ _("(dataset path)") }}</td><td><input id="projDataYamlInput" value="{{ project.get("data_yaml", training_config.get("data_yaml", "")) if project else training_config.get("data_yaml", "") }}" placeholder="D:\path\to\data.yaml" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px;"></td></tr>
-          <tr><td>{{ _("Model") }}</td><td><input id="projModelInput" value="{{ project.get("model", training_config.get("model", "yolov8n.pt")) if project else training_config.get("model", "yolov8n.pt") }}" placeholder="yolov8n.pt" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px;"></td></tr>
+          <tr><td style="width:120px;">{{ _("Detection Target") }}</td><td><input id="projTargetInput" value="{{ (project.get("detection_target", "") if project else "")|e }}" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px;"></td></tr>
+          <tr><td>{{ _("Data Type") }}</td><td><input id="projDataTypeInput" value="{{ (project.get("data_type", "") if project else "")|e }}" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px;"></td></tr>
+          <tr><td>{{ _("Description") }}</td><td><textarea id="projDescTableInput" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px; min-height:50px; font-family:inherit; font-size:13px;">{{ (project.get("description", "") if project else "")|e }}</textarea></td></tr>
+          <tr><td>data.yaml {{ _("(dataset path)") }}</td><td><input id="projDataYamlInput" value="{{ (project.get("data_yaml", training_config.get("data_yaml", "")) if project else training_config.get("data_yaml", ""))|e }}" placeholder="D:\path\to\data.yaml" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px;"></td></tr>
+          <tr><td>{{ _("Model") }}</td><td><input id="projModelInput" value="{{ (project.get("model", training_config.get("model", "yolov8m.pt")) if project else training_config.get("model", "yolov8m.pt"))|e }}" placeholder="yolov8m.pt" style="width:100%; padding:4px 8px; border:1px solid var(--border); border-radius:4px;"></td></tr>
         </table>
       </div>
     </div>
@@ -566,27 +580,96 @@
 </div>
 
 {# ─── Page 1: Dataset Report ─── #}
+{% set quick_current = dataset_quick_current|default(none) %}
+{% set quick_picks = dataset_quick_picks|default([]) %}
+{% set quick_root = dataset_quick_root|default(none) %}
 <div class="page {% if active_page == 'dataset' %}active{% endif %}" id="page1">
+{% if dataset_analysis_error %}
+<div id="datasetAnalysisError" role="alert" style="margin-bottom:16px; padding:12px; color:#991B1B; background:#FEF2F2;">
+  {{ _("Dataset Analysis") }}: {{ dataset_analysis_error|e }}
+  {% if dataset_analysis_audit and dataset_analysis_audit.skipped_images %}
+  <div>{{ _("Abnormal images") }}: {{ dataset_analysis_audit.skipped_images }}</div>
+  {% endif %}
+  <div>请检查所选目录是否包含可读取的图片或有效标注，再重新分析。此次分析失败不代表训练任务已停止。</div>
+</div>
+{% endif %}
+{% if dataset_analysis_unavailable %}
+<div id="datasetAnalysisUnavailable" role="status" style="margin-bottom:16px; padding:12px; color:#92400E; background:#FFFBEB;">
+  {{ _("Dataset report is incomplete or unavailable; please analyze the dataset again.") }}
+</div>
+{% endif %}
+{% if dataset and dataset.label_audit and dataset.label_audit.skipped_images %}
+<div id="datasetAuditSkip" role="status" style="margin-bottom:12px; padding:10px 12px; color:#92400E; background:#FFFBEB;">
+  {{ _("Abnormal images") }} {{ dataset.label_audit.skipped_images }} {{ _("will be skipped during training") }}
+</div>
+{% endif %}
 <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:16px;">
   <div class="section-title" style="border:none; margin:0; padding:0;">{{ _("Dataset Analysis Report") }}</div>
-  {% if dataset %}
-  {% set qs = dataset.summary.dataset_quality_score %}
+  {% if dataset and dataset.summary is mapping %}
+  {% set qs = dataset.summary.get("dataset_quality_score") %}
+  {% if qs is not none %}
   <span class="badge {% if qs >= 80 %}badge-green{% elif qs >= 50 %}badge-yellow{% else %}badge-red{% endif %}" style="font-size:13px; padding:4px 14px;">
     {{ _("Quality Score") }}: {{ qs }}
   </span>
+  {% endif %}
   {% endif %}
 </div>
 
 <div class="upload-zone" id="uploadZone" style="margin-bottom:16px; padding:16px; text-align:left;">
   <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
     <svg viewBox="0 0 24 24" style="width:24px; height:24px; stroke:var(--text-muted); stroke-width:1.5; fill:none; flex-shrink:0;" stroke-linecap="round" stroke-linejoin="round"><path d="M22 19a2 2 0 0 1-2 2H4a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h5l2 3h9a2 2 0 0 1 2 2z"/></svg>
-    <input type="text" id="datasetPathInput" placeholder="{{ _('Enter dataset folder path...') }}" style="flex:1; min-width:200px; padding:10px 14px; border:1px solid var(--border); border-radius:var(--radius); font-size:14px; font-family:inherit;">
+    <input type="text" id="datasetPathInput" value="{{ ((quick_current.path if quick_current else '') or '')|e }}" placeholder="{{ _('Enter dataset folder path...') }}" style="flex:1; min-width:200px; padding:10px 14px; border:1px solid var(--border); border-radius:var(--radius); font-size:14px; font-family:inherit;">
     <button type="button" onclick="browseFolder('datasetPathInput')" style="padding:10px 16px; background:var(--secondary); color:white; border:none; border-radius:var(--radius); cursor:pointer; font-size:13px; font-family:inherit; white-space:nowrap;">{{ _("Browse...") }}</button>
     <button type="button" id="datasetAnalyzeBtn" onclick="analyzeDatasetFolder()" style="padding:10px 20px; background:var(--primary); color:white; border:none; border-radius:var(--radius); cursor:pointer; font-size:13px; font-family:inherit; white-space:nowrap;">{{ _("Analyze") }}</button>
   </div>
   {# Browse panels replaced by shared modal dialog #}
-  <div style="font-size:13px; color:var(--text-secondary); margin-top:8px;">{{ _("Enter the full path to your dataset folder (must contain images/ and labels/ or data.yaml)") }}</div>
+  <div style="font-size:13px; color:var(--text-secondary); margin-top:8px;">{{ _("Enter the dataset folder path (images/ + labels/ with data.yaml or classes.txt).") }}</div>
   <div id="uploadStatus" style="margin-top:8px; font-size:13px; color:var(--text-secondary); display:none;"></div>
+</div>
+
+{# ── 数据集快捷入口：优先软件数据集根与已登记数据集；只提供可分析的路径 ── #}
+<div class="card" id="datasetQuickSection" style="margin-bottom:16px;">
+  <div class="card-title" style="margin-bottom:10px;">{{ _("Dataset Shortcut") }}</div>
+  <div id="datasetQuickCurrent" style="font-size:13px; color:var(--text-secondary); margin-bottom:10px;">
+    {% if quick_current %}
+      <span style="font-weight:600; color:var(--text);">{{ _("Current dataset") }}:</span>
+      <span>{{ quick_current.display_name|e }}</span>
+      {% if quick_current.has_snapshot %}
+      <span class="badge {% if quick_current.snapshot_valid %}badge-green{% else %}badge-yellow{% endif %}">
+        {% if quick_current.snapshot_valid %}{{ _("Snapshot Valid") }}{% else %}{{ _("Snapshot Corrupted") }}{% endif %}
+      </span>
+      <span style="margin-left:10px;">{{ _("Train") }}: <strong>{{ quick_current.train_count if quick_current.train_count is not none else "—" }}</strong>
+        | {{ _("Val") }}: <strong>{{ quick_current.val_count if quick_current.val_count is not none else "—" }}</strong></span>
+      {% else %}
+      <span class="badge badge-yellow">{{ _("No Snapshot") }}</span>
+      <span style="margin-left:10px;">{{ _("Create a materialized snapshot before training.") }}</span>
+      {% endif %}
+      {% if not quick_current.path %}
+        {% if quick_current.reason_code == "DATASET_PATH_MISSING" %}
+        <div style="margin-top:4px; color:var(--warning);">{{ _("The current dataset path is missing; choose another registered dataset.") }}</div>
+        {% else %}
+        <div style="margin-top:4px; color:var(--warning);">{{ _("The current dataset path is not inside the allowed dataset root; it cannot be selected here.") }}</div>
+        {% endif %}
+      {% endif %}
+    {% else %}
+      <span>{{ _("No current dataset yet. Choose a registered dataset or the dataset root below.") }}</span>
+    {% endif %}
+  </div>
+  <div style="display:flex; gap:8px; align-items:center; flex-wrap:wrap;">
+    <select id="datasetQuickSelect" onchange="selectDatasetQuick(this)" style="flex:1; min-width:240px; padding:8px; border:1px solid var(--border); border-radius:6px; font-size:13px; font-family:inherit;">
+      <option value="">{{ _("Select a registered dataset...") }}</option>
+      {% for pick in quick_picks %}
+      <option value="{{ (pick.path or '')|e }}" data-available="{{ 'true' if pick.available else 'false' }}" data-reason="{{ (pick.reason_code or '')|e }}" {% if not pick.available %}disabled{% endif %}>
+        {{ pick.display_name|e }} · {{ pick.validation_status|e }}{% if not pick.available %} · {{ _("Path unavailable") }}{% endif %}
+      </option>
+      {% endfor %}
+    </select>
+    {% if quick_root %}
+    <button type="button" class="btn btn-outline btn-sm" onclick="openDatasetRoot()">{{ _("Open dataset root") }}</button>
+    {% endif %}
+    <span style="font-size:12px; color:var(--text-muted);">{{ (quick_root or '')|e }}</span>
+  </div>
+  <div id="datasetQuickMessage" style="margin-top:8px; font-size:12px; display:none;"></div>
 </div>
 
 {% if dataset %}
@@ -710,7 +793,7 @@
   <div class="col">
     <div class="card">
       <div class="card-title" style="margin-bottom:10px;">{{ _("Key Issues") }}</div>
-      {% set issues = dataset.summary.key_issues %}
+      {% set issues = dataset.summary.get("key_issues", []) if dataset.summary is mapping else [] %}
       {% if issues %}
       <ul style="padding-left: 16px;">
         {% for issue in issues %}
@@ -729,9 +812,9 @@
     <svg viewBox="0 0 24 24" stroke-linecap="round" stroke-linejoin="round"><polygon points="13 2 3 14 12 14 11 22 21 10 12 10 13 2"/></svg>
     {{ _("AI Summary") }}
   </div>
-  <div>{{ _("Dataset quality score") }}: <strong>{{ dataset.summary.dataset_quality_score }}</strong>.
-  {% if dataset.summary.key_issues %}
-  {{ _("Detected") }} {{ dataset.summary.key_issues|length }} {{ _("issue(s)") }}: {{ dataset.summary.key_issues|join("; ") }}.
+  <div>{{ _("Dataset quality score") }}: <strong>{{ dataset.summary.get("dataset_quality_score", "-") if dataset.summary is mapping else "-" }}</strong>.
+  {% if dataset.summary is mapping and dataset.summary.get("key_issues") %}
+  {{ _("Detected") }} {{ dataset.summary.get("key_issues")|length }} {{ _("issue(s)") }}: {{ dataset.summary.get("key_issues")|join("; ") }}.
   {% else %}
   {{ _("No critical issues detected.") }}
   {% endif %}
@@ -783,7 +866,7 @@
   <div style="text-align:center; padding:40px 20px;">
     <svg viewBox="0 0 24 24" style="width:48px; height:48px; stroke:var(--text-muted); stroke-width:1.5; fill:none; margin-bottom:12px;" stroke-linecap="round" stroke-linejoin="round"><path d="M14 2H6a2 2 0 0 0-2 2v16a2 2 0 0 0 2 2h12a2 2 0 0 0 2-2V8z"/><polyline points="14 2 14 8 20 8"/></svg>
     <div style="font-size:15px; color:var(--text-secondary); margin-bottom:4px;">{{ _("No Dataset Analysis Available") }}</div>
-    <div style="font-size:13px; color:var(--text-muted);">{{ _("Upload a dataset ZIP above to start analysis.") }}</div>
+    <div style="font-size:13px; color:var(--text-muted);">{{ _("Choose a dataset folder above to start analysis.") }}</div>
   </div>
 </div>
 {% endif %}
@@ -802,6 +885,7 @@
     {% endif %}
   </div>
   {% if latest_dataset.split and latest_dataset.snapshot_id %}
+    {% set snap_loc = snapshot_location|default(none) %}
     <div style="display:flex; align-items:center; gap:8px; flex-wrap:wrap;">
       <span class="badge {% if latest_dataset.snapshot_valid %}badge-green{% else %}badge-yellow{% endif %}">
         {% if latest_dataset.snapshot_valid %}{{ _("Snapshot Valid") }}{% else %}{{ _("Snapshot Corrupted") }}{% endif %}
@@ -818,6 +902,27 @@
       <span style="font-size:12px; color:var(--text-muted);">
         data.yaml: <code>{{ latest_dataset.data_yaml_path }}</code>
       </span>
+    </div>
+    <div id="snapshotLocation" style="margin-top:8px; font-size:12px; color:var(--text-secondary);">
+      {% if snap_loc %}
+      <div style="margin-bottom:3px;">
+        {{ _("Container location") }}: <code>{{ snap_loc.container_path|e }}</code>
+        <button type="button" id="snapshotCopyContainer" class="btn btn-outline btn-sm" data-copy-text="{{ snap_loc.container_path|e }}">{{ _("Copy") }}</button>
+      </div>
+      {% if snap_loc.server_path %}
+      <div style="margin-bottom:3px;">
+        {{ _("Server location") }}: <code>{{ snap_loc.server_path|e }}</code>
+        <button type="button" id="snapshotCopyServer" class="btn btn-outline btn-sm" data-copy-text="{{ snap_loc.server_path|e }}">{{ _("Copy server path") }}</button>
+      </div>
+      {% else %}
+      <div style="margin-bottom:3px; color:var(--warning);">{{ _("Server path is not configured; contact operations.") }}</div>
+      <button type="button" id="snapshotCopyServer" class="btn btn-outline btn-sm" disabled>{{ _("Copy server path") }}</button>
+      {% endif %}
+      <button type="button" id="snapshotBrowseBtn" class="btn btn-outline btn-sm" data-snapshot-id="{{ latest_dataset.snapshot_id|e }}">{{ _("View snapshot folder") }}</button>
+      {% if snap_loc.server_path %}<span class="text-muted" style="margin-left:6px;">{{ _("Server location") }} ↔ {{ _("Container location") }}</span>{% endif %}
+      {% else %}
+      <div class="text-muted">{{ _("The snapshot location could not be verified.") }}</div>
+      {% endif %}
     </div>
     {% if not latest_dataset.snapshot_valid %}
     <div style="margin-top:8px; font-size:12px; color:var(--destructive);">{{ _("Snapshot files are missing or digest mismatch; it cannot be used for training.") }}</div>
@@ -915,6 +1020,10 @@
         <svg viewBox="0 0 24 24" stroke="currentColor" stroke-width="2" fill="none" stroke-linecap="round" stroke-linejoin="round"><rect x="6" y="6" width="12" height="12" rx="1"/></svg>
         {{ _("停止") }}
       </button>
+      {# 停止未确认时保留一条明确的状态查询入口；不启动任何新任务。 #}
+      <button type="button" class="btn btn-outline btn-sm" style="display:none;" id="tuningStateRefreshBtn" onclick="retryTuningStatus()">
+        {{ _("Refresh status") }}
+      </button>
     </div>
     {# HPO 主摘要：简短显示实际数据/模型/预算与轮数/设备提示；技术细节默认折叠。
        带 hpo-mode：HPO 模式下始终显示（无 GPU 的设备提示必须可见）。 #}
@@ -946,6 +1055,64 @@
   <div id="trainingAnalysisResult" style="display:none; margin-top:12px; padding:12px; background:var(--success-bg); border:1px solid var(--success); border-radius:var(--radius);">
     <div style="font-weight:600; font-size:13px; color:var(--success); margin-bottom:4px;">{{ _("Analysis result") }}</div>
     <div id="trainingAnalysisContent" style="font-size:13px;"></div>
+  </div>
+  {# 最近一次手动分析的参考结果：服务端只读恢复，不重新调用 API。 #}
+  {% set lta = latest_training_analysis|default(none) %}
+  <div id="trainingAiAnalysis" class="{% if not lta %}hidden{% endif %}" style="margin-top:12px; padding:12px; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface);">
+    {% if lta %}
+    <div style="font-weight:600; font-size:13px; margin-bottom:4px;">{{ _("Reference analysis (last manual analysis)") }}</div>
+    <div class="text-muted" style="font-size:12px; margin-bottom:6px;">
+      {{ _("This is a saved reference analysis from a previous manual run; it is not the current task or the final best result.") }}
+    </div>
+    <div style="font-size:12px; margin-bottom:4px;">
+      {{ _("Run") }}: <strong>{{ lta.run_name|e }}</strong>
+      · {{ lta.analyzed_at|e }}
+    </div>
+    {% set tc = lta.training_conditions if lta.training_conditions is mapping else {} %}
+    <div class="text-muted" style="font-size:12px; margin-bottom:6px;">
+      {{ _("Training conditions") }}: model={{ (tc.get("model") or "—")|e }}
+      · epochs={{ tc.get("epochs") if tc.get("epochs") is not none else "—" }}
+      · imgsz={{ tc.get("imgsz") if tc.get("imgsz") is not none else "—" }}
+      · batch={{ tc.get("batch") if tc.get("batch") is not none else "—" }}
+    </div>
+    {% set llm = lta.get("llm") if lta.get("llm") is mapping else {} %}
+    {% set sug = lta.get("suggestion") if lta.get("suggestion") is mapping else {} %}
+    {% set vis = lta.get("vision") if lta.get("vision") is mapping else {} %}
+    <div style="font-size:12px;">{{ _("Metrics analysis") }}:
+      {% if lta.get("metrics_status") == "ok" %}{{ _("Success") }}
+      {% elif lta.get("metrics_status") == "failed" %}{{ _("Failed") }}
+      {% else %}{{ _("No metrics returned") }}{% endif %}
+    </div>
+    <div style="font-size:12px; margin-top:4px;">{{ _("AI diagnosis") }}:
+      {% if llm.get("status") == "ok" %}{{ _("Success") }}
+      {% elif llm.get("status") == "error" %}{{ _("Failed") }} — {{ (llm.get("error") or "")|e }}
+      {% elif llm.get("status") == "disabled" %}{{ _("Not enabled") }}
+      {% elif llm.get("status") == "empty" %}{{ _("No content returned") }}
+      {% else %}{{ _("Not executed") }}{% endif %}
+    </div>
+    {% if llm.get("diagnosis") %}
+    <pre style="white-space:pre-wrap; font-family:inherit; font-size:12px; margin:4px 0 0 0;">{{ llm.get("diagnosis")|e }}</pre>
+    {% endif %}
+    <div style="font-size:12px; margin-top:4px;">{{ _("Structured suggestion") }}:
+      {% if sug.get("status") == "ok" %}{{ _("Success") }}
+      {% elif sug.get("status") == "error" %}{{ _("Failed") }} — {{ (sug.get("error") or "")|e }}
+      {% elif sug.get("status") == "none" %}{{ _("No adjustment suggested") }}
+      {% else %}{{ _("Not executed") }}{% endif %}
+    </div>
+    {% if sug.get("action") %}
+    <pre style="white-space:pre-wrap; font-family:inherit; font-size:12px; margin:4px 0 0 0;">{{ sug.get("action")|e }}</pre>
+    {% endif %}
+    <div style="font-size:12px; margin-top:4px;">{{ _("Vision analysis") }}:
+      {% if vis.get("status") == "ok" %}{{ _("Success") }}
+      {% elif vis.get("status") == "error" %}{{ _("Failed") }} — {{ (vis.get("error") or "")|e }}
+      {% elif vis.get("status") == "disabled" %}{{ _("Not enabled") }}
+      {% elif vis.get("status") == "empty" %}{{ _("No content returned") }}
+      {% else %}{{ _("Not executed") }}{% endif %}
+    </div>
+    {% if vis.get("text") %}
+    <pre style="white-space:pre-wrap; font-family:inherit; font-size:12px; margin:4px 0 0 0;">{{ vis.get("text")|e }}</pre>
+    {% endif %}
+    {% endif %}
   </div>
 </div>
 
@@ -1039,7 +1206,7 @@
           <div class="callout" style="background:var(--warning-bg); border:1px solid var(--accent-border); margin-bottom:12px;">
             <div style="font-size:13px; color:var(--text-secondary); line-height:1.6;">
               {{ _("Vision analysis requires confusion_matrix_normalized.png and val_batch*.jpg from the training output directory.") }}<br>
-              {{ _("Upload a complete YOLO train directory ZIP, or ensure local detect/ directory has training results.") }}
+              {{ _("Choose a complete YOLO training directory, or ensure local detect/ has training results.") }}
             </div>
           </div>
           {% endif %}
@@ -1203,8 +1370,13 @@
              这五项属于技术设置，统一收进下方“高级技术选项”折叠区（同一套控件，
              不复制第二份；默认值、探测、校验与提交字段都不变）。 #}
           <div style="display:grid; grid-template-columns:1fr 1fr; gap:6px;">
-            <div><label style="font-size:12px;">{{ _("Trial Count (includes failed/cancelled slots)") }}</label><input type="number" id="hpoBudget" name="budget" value="10" min="1" max="100" style="width:100%; padding:6px; border:1px solid var(--border); border-radius:6px; font-size:12px;"></div>
-            <div><label style="font-size:12px;">{{ _("Epochs per Trial") }}</label><input type="number" id="hpoEpochs" name="epochs" value="30" min="1" max="1000" style="width:100%; padding:6px; border:1px solid var(--border); border-radius:6px; font-size:12px;"></div>
+            <div><label style="font-size:12px;">{{ _("Trial Count (includes failed/cancelled slots)") }}</label><input type="number" id="hpoBudget" name="budget" value="5" min="1" max="100" style="width:100%; padding:6px; border:1px solid var(--border); border-radius:6px; font-size:12px;"></div>
+            <div><label style="font-size:12px;">{{ _("Epochs per Trial") }}</label><input type="number" id="hpoEpochs" name="epochs" value="25" min="1" max="1000" style="width:100%; padding:6px; border:1px solid var(--border); border-radius:6px; font-size:12px;"></div>
+          </div>
+          <div style="margin-top:6px;">
+            <label for="hpoTrainRatio" style="font-size:12px;">{{ _("Exploration Data Ratio (%)") }}</label>
+            <input type="number" id="hpoTrainRatio" name="train_ratio_percent" value="50" min="10" max="100" step="1" style="width:100%; padding:6px; border:1px solid var(--border); border-radius:6px; font-size:12px;">
+            <div class="text-muted" style="font-size:11px; margin-top:2px;">{{ _("Only the bound snapshot's train split is sampled; the validation split stays complete and fixed.") }}</div>
           </div>
           {# 数据与权重：直接可见、可直接操作。提交值只能来自受控列表选项，
              HPO 主界面不提供可编辑的物理路径输入。 #}
@@ -1273,7 +1445,7 @@
         </div>
         <div class="llm-only" style="margin-bottom:12px;">
           <label style="font-size:13px; font-weight:500; display:block; margin-bottom:4px;">{{ _("Reference Run") }}</label>
-          <select name="reference_run" style="width:100%; padding:8px; border:1px solid var(--border); border-radius:6px; font-size:13px; font-family:inherit;">
+          <select id="llmReferenceRun" name="reference_run" data-auto-run="{{ (training.runs.keys()|list|first) if training and training.runs else '' }}" style="width:100%; padding:8px; border:1px solid var(--border); border-radius:6px; font-size:13px; font-family:inherit;">
             <option value="">{{ _("Auto-detect") }}</option>
             {% for rn in training.runs.keys() %}
             <option value="{{ rn }}">{{ rn }}</option>
@@ -1281,8 +1453,37 @@
           </select>
         </div>
         <div class="llm-only" style="margin-bottom:12px;">
-          <label style="font-size:13px; font-weight:500; display:block; margin-bottom:4px;">{{ _("Max Retries") }}</label>
+          <label style="font-size:13px; font-weight:500; display:block; margin-bottom:4px;">{{ _("Max Tuning Iterations") }}</label>
           <input type="number" name="max_retries" value="3" min="1" max="10" style="width:100%; padding:8px; border:1px solid var(--border); border-radius:6px; font-size:13px; font-family:inherit;">
+          <div class="text-muted" style="font-size:11px; margin-top:2px;">{{ _("Total tuning iterations, including failed/cancelled slots; it is not an extra failure-retry budget.") }}</div>
+        </div>
+        <div class="llm-only" style="margin-bottom:12px;">
+          <label for="llmTrainRatio" style="font-size:13px; font-weight:500; display:block; margin-bottom:4px;">{{ _("Training Data Ratio (%)") }}</label>
+          <input type="number" id="llmTrainRatio" name="train_ratio_percent" value="100" min="10" max="100" step="1" style="width:100%; padding:8px; border:1px solid var(--border); border-radius:6px; font-size:13px; font-family:inherit;">
+          <div class="text-muted" style="font-size:11px; margin-top:2px;">{{ _("Only the reference snapshot's train split is sampled; the validation split stays complete and fixed. 100% uses the full train split.") }}</div>
+        </div>
+        <div class="llm-only" id="llmInheritedConditions" style="margin-bottom:12px; padding:10px; border:1px solid var(--border); border-radius:6px; background:var(--surface);">
+          <div style="font-weight:600; font-size:12px; margin-bottom:4px;">{{ _("Inherited Training Conditions") }}</div>
+          <div id="llmInheritedText" class="text-muted" style="font-size:12px;">{{ _("Select a reference run to preview the exact inherited conditions.") }}</div>
+          <div style="display:grid; grid-template-columns:1fr 90px 90px; gap:8px; margin-top:8px; align-items:end;">
+            <div>
+              <label for="llmModelSelect" style="font-size:11px; color:var(--text-secondary);">{{ _("Model") }}</label>
+              <select id="llmModelSelect" style="width:100%; padding:6px; border:1px solid var(--border); border-radius:6px; font-size:12px; font-family:inherit;"></select>
+            </div>
+            <div>
+              <label for="llmImgsz" style="font-size:11px; color:var(--text-secondary);">{{ _("Image Size") }}</label>
+              <input type="number" id="llmImgsz" min="32" max="2048" step="32" style="width:100%; padding:6px; border:1px solid var(--border); border-radius:6px; font-size:12px;">
+            </div>
+            <div>
+              <label for="llmBatch" style="font-size:11px; color:var(--text-secondary);">{{ _("Batch") }}</label>
+              <input type="number" id="llmBatch" min="1" max="256" step="1" style="width:100%; padding:6px; border:1px solid var(--border); border-radius:6px; font-size:12px;">
+            </div>
+          </div>
+          <div class="text-muted" style="font-size:11px; margin-top:4px;">{{ _("The reference run keeps its original conditions; differences are recorded and shown.") }}</div>
+          <label style="display:flex; align-items:flex-start; gap:6px; margin-top:6px; font-size:12px; color:var(--text-secondary);">
+            <input type="checkbox" id="llmConditionConfirm" style="margin-top:2px;">
+            <span>{{ _("I confirm the training conditions (model/image size/batch) and the training data ratio above for this run.") }}</span>
+          </label>
         </div>
         <div class="llm-only" style="margin-bottom:12px;">
           <label style="font-size:13px; font-weight:500; display:block; margin-bottom:4px;">{{ _("Evaluation Mode") }}</label>
@@ -1341,6 +1542,7 @@
         <span style="font-weight:600; font-size:14px;">{{ _("Tuning Progress") }}</span>
       </div>
       <div id="tuningStatus" class="text-muted mb-2">{{ _("Initializing...") }}</div>
+      <div id="tuningRecoveryNote" class="hidden" style="margin-bottom:8px; padding:8px 12px; background:var(--accent-bg); border:1px solid var(--accent); border-radius:8px; font-size:12px; color:var(--text-secondary);"></div>
       <div class="pipeline" id="pipelineIndicator">
         <span class="pipeline-step" data-step="perception">1. {{ _("感知") }}</span>
         <span class="pipeline-arrow">→</span>
@@ -1541,14 +1743,31 @@
     <div style="margin-top:14px; padding-top:12px; border-top:1px solid var(--muted);" id="hpoFormalForm">
       <div style="font-weight:600; font-size:13px; margin-bottom:6px;">{{ _("Formal Training with Best Parameters") }}</div>
       <div id="hpoFormalSummary" style="font-size:12px; margin-bottom:8px;"></div>
-      {# 正式训练只允许调整轮数：batch/imgsz/device 与搜索阶段完全一致（服务端强校验） #}
-      <div style="display:grid; grid-template-columns:1fr 2fr; gap:8px; margin-top:8px; align-items:end;">
+      {# 已批准切换契约：正式训练可在启动前确认受控模型/尺寸/batch/轮数；
+         device 仍由研究执行条件冻结。默认目标 m/640/16/100。 #}
+      <div style="display:grid; grid-template-columns:2fr 90px 90px 90px; gap:8px; margin-top:8px; align-items:end;">
         <div>
-          <label style="font-size:12px;">{{ _("Training Epochs") }}</label>
+          <label for="hpoFormalModel" style="font-size:12px;">{{ _("Formal Training Model") }}</label>
+          <select id="hpoFormalModel" style="width:100%; padding:6px; border:1px solid var(--border); border-radius:6px; font-size:12px; font-family:inherit;"></select>
+        </div>
+        <div>
+          <label for="hpoFormalImgsz" style="font-size:12px;">{{ _("Image Size") }}</label>
+          <input type="number" id="hpoFormalImgsz" value="640" min="32" max="2048" step="32" style="width:100%; padding:6px; border:1px solid var(--border); border-radius:6px; font-size:12px;">
+        </div>
+        <div>
+          <label for="hpoFormalBatch" style="font-size:12px;">{{ _("Batch") }}</label>
+          <input type="number" id="hpoFormalBatch" value="16" min="1" max="256" step="1" style="width:100%; padding:6px; border:1px solid var(--border); border-radius:6px; font-size:12px;">
+        </div>
+        <div>
+          <label for="hpoFormalEpochs" style="font-size:12px;">{{ _("Training Epochs") }}</label>
           <input type="number" id="hpoFormalEpochs" value="100" min="1" max="1000" style="width:100%; padding:6px; border:1px solid var(--border); border-radius:6px; font-size:12px;">
         </div>
-        <div id="hpoFormalConditions" class="text-muted" style="font-size:12px;"></div>
       </div>
+      <div id="hpoFormalConditions" class="text-muted" style="font-size:12px; margin-top:6px;"></div>
+      <label style="display:flex; align-items:flex-start; gap:6px; margin-top:8px; font-size:12px; color:var(--text-secondary);">
+        <input type="checkbox" id="hpoFormalConfirm" style="margin-top:2px;">
+        <span>{{ _("I confirm the formal training model, image size, batch and epochs shown above.") }}</span>
+      </label>
       <div style="margin-top:8px;">
         <button type="button" class="btn btn-primary btn-sm" id="hpoFormalBestBtn" onclick="hpoStartFormalTraining()" disabled>{{ _("Start Formal Training with Best Parameters") }}</button>
       </div>
@@ -1743,7 +1962,7 @@
     <table>
       <tr>
         <td style="width:130px;">data.yaml *</td>
-        <td><input id="trainDataYaml" value="{% if latest_dataset and latest_dataset.snapshot_valid %}{{ latest_dataset.data_yaml_path }}{% else %}{{ project.get("data_yaml", training_config.get("data_yaml", "")) }}{% endif %}" placeholder="D:\path\to\data.yaml" style="width:100%; padding:6px 8px; border:1px solid var(--border); border-radius:4px; font-size:13px;"></td>
+        <td><input id="trainDataYaml" value="{% if latest_dataset and latest_dataset.snapshot_valid %}{{ latest_dataset.data_yaml_path|e }}{% else %}{{ (project.get("data_yaml", training_config.get("data_yaml", "")))|e }}{% endif %}" placeholder="D:\path\to\data.yaml" style="width:100%; padding:6px 8px; border:1px solid var(--border); border-radius:4px; font-size:13px;"></td>
       </tr>
       <tr>
         <td>{{ _("Model") }}</td>
@@ -1875,7 +2094,7 @@
     <tbody id="historyBody">
     {% for exp in experiment_history %}
     <tr class="history-row" data-source="{{ exp.source }}" data-status="{{ exp.status }}" data-dataset-id="{{ exp.dataset_id or '' }}" data-detail="exp_details_{{ loop.index0 }}"
-        data-name="{{ (exp.run_name or '')|e }}" data-model="{{ ((exp.params or {}).get('model', ''))|e }}"
+        data-run-id="{{ exp.run_id|e }}" data-run-name="{{ (exp.run_name or '')|e }}" data-name="{{ (exp.run_name or '')|e }}" data-model="{{ ((exp.params or {}).get('model', ''))|e }}"
         data-map50="{{ exp.metrics.get('mAP50') if exp.metrics and exp.metrics.get('mAP50') is not none else '' }}"
         data-map50_95="{{ exp.metrics.get('mAP50_95') if exp.metrics and exp.metrics.get('mAP50_95') is not none else '' }}"
         data-time="{{ exp.finished_at or exp.updated_at or '' }}" style="cursor:pointer;">
@@ -1904,6 +2123,7 @@
       <td style="display:flex; gap:6px; align-items:center;">
         <button class="btn btn-outline btn-sm" onclick="event.stopPropagation(); toggleDetails('exp_details_{{ loop.index0 }}')">{{ _("Details") }}</button>
         <button class="btn btn-outline btn-sm" onclick="event.stopPropagation(); showExperimentDetail('{{ exp.run_id|e }}')">{{ _("Open Detail") }}</button>
+        <button class="btn btn-outline btn-sm" data-download-pt="1" data-run-id="{{ exp.run_id|e }}" data-run-name="{{ (exp.run_name or '')|e }}" title="{{ _('Download PT') }}">PT</button>
       </td>
     </tr>
     <tr id="exp_details_{{ loop.index0 }}" class="history-details" style="display:none;">
@@ -1981,6 +2201,14 @@
             <button type="button" class="btn btn-outline btn-sm" data-open-report data-run-id="{{ exp.run_id|e }}">{{ _("View Report") }}</button>
           </div>
           {% endif %}
+          <div style="flex:1; min-width:210px;">
+            <div class="card-title" style="margin-bottom:4px;">{{ _("Result Actions") }}</div>
+            <div style="display:flex; gap:6px; flex-wrap:wrap;">
+              <button type="button" class="btn btn-outline btn-sm" data-run-id="{{ exp.run_id|e }}" data-run-name="{{ (exp.run_name or '')|e }}" onclick="downloadRunPt(this.getAttribute('data-run-id'), this.getAttribute('data-run-name'))">{{ _("Download PT") }}</button>
+              <button type="button" class="btn btn-outline btn-sm" data-browse-results="1" data-run-id="{{ exp.run_id|e }}" data-run-name="{{ (exp.run_name or '')|e }}" onclick="openRunBrowser(this.getAttribute('data-run-id'), this.getAttribute('data-run-name'))">{{ _("View result folder") }}</button>
+              <button type="button" class="btn btn-outline btn-sm" data-run-id="{{ exp.run_id|e }}" data-run-name="{{ (exp.run_name or '')|e }}" onclick="copyRunServerPath(this.getAttribute('data-run-id'), this.getAttribute('data-run-name'), this)">{{ _("Copy server path") }}</button>
+            </div>
+          </div>
         </div>
       </td>
     </tr>
@@ -2100,6 +2328,8 @@
       <button type="button" class="modal-close" onclick="closeBrowseModal()">&times;</button>
     </div>
     <div class="modal-path" id="browseModalPath"></div>
+    <button type="button" id="browseHomeBtn" onclick="browseDatasetHome()" style="display:none; margin-bottom:8px; padding:6px 12px; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); color:var(--text); cursor:pointer;">Home</button>
+    <div id="browseModalServer" style="font-size:12px; color:var(--text-secondary); margin-bottom:6px; word-break:break-all;"></div>
     <div class="modal-body" id="browseModalBody">
       <div class="browse-loading">
         <svg viewBox="0 0 24 24" style="width:18px; height:18px; stroke:currentColor; stroke-width:2; fill:none;" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" stroke-dasharray="30 70" stroke-dashoffset="0"><animate attributeName="stroke-dashoffset" values="0;100" dur="1s" repeatCount="indefinite"/></circle></svg>
@@ -2124,7 +2354,10 @@
       <div style="text-align:center; padding:20px; color:var(--text-muted);">{{ _("Loading...") }}</div>
     </div>
     <div style="margin-top:12px; display:flex; justify-content:space-between; align-items:center;">
-      <button type="button" id="saveReportBtn" data-train-name="" onclick="saveBestReport(this.dataset.trainName)" style="padding:8px 16px; border:1px solid var(--accent); border-radius:var(--radius); background:var(--accent-bg); cursor:pointer; font-size:13px; font-family:inherit; color:var(--accent);">💾 {{ _("Save Report") }}</button>
+      {# The save backend is not fixed: keep the element for existing result
+         ownership tests, but never expose an action that can fail silently.
+         Viewing the analysis, the final TXT and the AI summary stay available. #}
+      <button type="button" id="saveReportBtn" data-train-name="" onclick="saveBestReport(this.dataset.trainName)" aria-hidden="true" tabindex="-1" style="display:none;">💾 {{ _("Save Report") }}</button>
       <button type="button" onclick="_closeBestReport()" style="padding:8px 16px; border:1px solid var(--border); border-radius:var(--radius); background:var(--surface); cursor:pointer; font-size:13px; font-family:inherit;">{{ _("Close") }}</button>
     </div>
   </div>
@@ -2169,6 +2402,23 @@
   </div>
 </div>
 
+{# Read-only artifact browser (snapshot / verified run directory) #}
+<div id="artifactBrowserModal" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.5); z-index:1002; align-items:center; justify-content:center; padding:20px;">
+  <div style="background:var(--surface); border-radius:12px; max-width:820px; width:100%; max-height:86vh; display:flex; flex-direction:column; box-shadow:0 10px 40px rgba(0,0,0,0.25);">
+    <div style="display:flex; justify-content:space-between; align-items:center; padding:14px 20px; border-bottom:1px solid var(--border);">
+      <div class="section-title" id="artifactBrowserTitle" style="border:none; margin:0; padding:0;">{{ _("Snapshot Files") }}</div>
+      <button type="button" onclick="closeArtifactBrowser()" class="btn btn-outline btn-sm">{{ _("Close") }}</button>
+    </div>
+    <div style="padding:10px 20px; font-size:12px; border-bottom:1px solid var(--border); display:flex; gap:10px; flex-wrap:wrap; align-items:center;">
+      {# 服务器真实绝对路径是主信息；容器路径只作辅助对照。 #}
+      <code id="artifactBrowserServer" style="word-break:break-all;"></code>
+      <span id="artifactBrowserPath" class="text-muted" style="word-break:break-all;"></span>
+      <button type="button" id="artifactBrowserCopy" class="btn btn-outline btn-sm">{{ _("Copy server path") }}</button>
+    </div>
+    <div id="artifactBrowserBody" style="font-size:13px; overflow-y:auto; padding:12px 20px; flex:1;"></div>
+  </div>
+</div>
+
 {# P5: read-only auto tuning audit modal #}
 <div id="auditViewModal" style="display:none; position:fixed; inset:0; background:rgba(15,23,42,0.5); z-index:1001; align-items:center; justify-content:center; padding:20px;">
   <div style="background:var(--surface); border-radius:12px; max-width:960px; width:100%; max-height:88vh; display:flex; flex-direction:column; box-shadow:0 10px 40px rgba(0,0,0,0.25);">
@@ -2188,6 +2438,11 @@ window._CSRF_TOKEN = {{ csrf_token|default('')|tojson }};
 window._DATASET_IDS = [
   {% for ds in dataset_index %}{{ ds.dataset_id|tojson }}{% if not loop.last %},{% endif %}{% endfor %}
 ];
+// The container's read-only dataset root. It is null on the Windows desktop,
+// where the picker keeps its existing drive/root behaviour.
+window._DATASET_BROWSE_ROOT = {{ quick_root|default(none)|tojson }};
+window._DATASET_BROWSE_START = {{ dataset_browse_start|default(none)|tojson }};
+window._DATASET_BROWSE_HOME = {{ dataset_browse_home|default(none)|tojson }};
 // Bugfix P4: shared display vocabulary injected from the same Python module
 // (auto_tune.modules.presentation) that future P5 report generators will use.
 window._EXPERIMENT_LABELS = {{ experiment_labels|default({})|tojson }};
@@ -2197,6 +2452,7 @@ window._EXPERIMENT_LABELS = {{ experiment_labels|default({})|tojson }};
 // 写死任何中文。每个值都经 tojson 转义（本模板 autoescape=False）。
 window._MODEL_LIBRARY_TEXT = {
   selectPlaceholder: {{ _("Select a weight from the controlled library")|tojson }},
+  inheritStudyWeight: {{ _("Inherit study weight")|tojson }},
   originManaged: {{ _("Weight library")|tojson }},
   originLegacy: {{ _("Compatibility source")|tojson }},
   listUnavailable: {{ _("Weight list is temporarily unavailable; keeping the current selection.")|tojson }},
@@ -2224,6 +2480,10 @@ window._MODEL_LIBRARY_TEXT = {
   exportUnknown: {{ _("Export result unknown; refresh this page to confirm whether an ONNX file was produced.")|tojson }},
   exportStatusUnavailable: {{ _("Export status is temporarily unavailable; please retry later.")|tojson }},
   downloadPrefix: {{ _("Download ONNX")|tojson }},
+  trainDefaultBound: {{ _("Bound the configured initial weight.")|tojson }},
+  trainDefaultMissing: {{ _("The configured initial weight is not in the controlled library; upload it or choose another.")|tojson }},
+  trainDefaultInvalid: {{ _("The configured initial weight is invalid; fix the configuration or choose a weight.")|tojson }},
+  trainDefaultUnavailable: {{ _("Failed to read the default initial weight; reopen this window or choose one manually.")|tojson }},
 };
 
 function _experimentFieldLabel(key) {
@@ -2347,6 +2607,9 @@ function _subscribeActiveRun(state) {
   // using its run_id + last_event.seq. A stopped or terminal run never
   // reconnects as an active stream.
   if (!state || state.running !== true || !state.run_id) return;
+  // An LLM tuning run belongs to the tuning card and its own replay path. The
+  // shared monitor must not open a second subscription to the same stream.
+  if (state.run_kind === 'tuning') return;
   var afterSeq = (state.last_event && state.last_event.seq != null) ? state.last_event.seq : 0;
   if (_reconnectAbort) { _reconnectAbort.abort(); _reconnectAbort = null; }
   var generation = _streamGeneration;
@@ -2911,7 +3174,67 @@ function _renderExperimentDetail(d) {
         ds.table.appendChild(_detailRow(_experimentFieldLabel(kv[0]),
           kv[2] === 'enum' ? _experimentEnumLabel(kv[1]) : kv[1]));
       });
+    if (d.dataset.snapshot_id) {
+      var snapRow = document.createElement('tr');
+      var snapLabel = document.createElement('td');
+      snapLabel.textContent = '{{ _("Snapshot location") }}';
+      snapLabel.style.padding = '4px 10px 4px 0';
+      var snapCell = document.createElement('td');
+      var snapBrowse = document.createElement('button');
+      snapBrowse.type = 'button';
+      snapBrowse.className = 'btn btn-outline btn-sm';
+      snapBrowse.textContent = '{{ _("View snapshot folder") }}';
+      snapBrowse.addEventListener('click', function () {
+        openSnapshotBrowser(d.dataset.snapshot_id);
+      });
+      var snapCopy = document.createElement('button');
+      snapCopy.type = 'button';
+      snapCopy.className = 'btn btn-outline btn-sm';
+      snapCopy.style.marginLeft = '6px';
+      snapCopy.textContent = '{{ _("Copy server path") }}';
+      snapCopy.addEventListener('click', function () {
+        copySnapshotPath(d.dataset.snapshot_id, snapCopy);
+      });
+      snapCell.appendChild(snapBrowse);
+      snapCell.appendChild(snapCopy);
+      snapRow.appendChild(snapLabel);
+      snapRow.appendChild(snapCell);
+      ds.table.appendChild(snapRow);
+    }
     body.appendChild(ds.wrap);
+  }
+
+  if (d.run_id) {
+    // 详情弹窗和可见行/右键菜单使用同一组按 run 身份解析的结果操作。
+    var ra = _detailBlock('{{ _("Result Actions") }}');
+    var raBar = document.createElement('div');
+    raBar.style.display = 'flex';
+    raBar.style.gap = '6px';
+    raBar.style.flexWrap = 'wrap';
+    function detailAction(text, handler) {
+      var b = document.createElement('button');
+      b.type = 'button';
+      b.className = 'btn btn-outline btn-sm';
+      b.textContent = text;
+      b.addEventListener('click', handler);
+      return b;
+    }
+    raBar.appendChild(detailAction('{{ _("Download PT") }}', function () {
+      downloadRunPt(d.run_id, d.run_name || '');
+    }));
+    var detailBrowse = detailAction('{{ _("View result folder") }}', function () {
+      openRunBrowser(d.run_id, d.run_name || '');
+    });
+    detailBrowse.setAttribute('data-browse-results', '1');
+    detailBrowse.setAttribute('data-run-id', d.run_id);
+    raBar.appendChild(detailBrowse);
+    var detailCopy = detailAction('{{ _("Copy server path") }}', function () {
+      copyRunServerPath(d.run_id, d.run_name || '', detailCopy);
+    });
+    detailCopy.setAttribute('data-copy-server-path', '1');
+    raBar.appendChild(detailCopy);
+    ra.wrap.appendChild(raBar);
+    body.appendChild(ra.wrap);
   }
 
   if (d.params && Object.keys(d.params).length > 0) {
@@ -3664,6 +3987,39 @@ function _historyDetailRow(exp) {
     rd.appendChild(rl);
     wrap.appendChild(rd);
   }
+  var actions = document.createElement('div');
+  actions.style.flex = '1';
+  actions.style.minWidth = '210px';
+  var ah = document.createElement('div');
+  ah.className = 'card-title';
+  ah.style.marginBottom = '4px';
+  ah.textContent = '{{ _("Result Actions") }}';
+  actions.appendChild(ah);
+  function actionButton(text, handler) {
+    var b = document.createElement('button');
+    b.type = 'button';
+    b.className = 'btn btn-outline btn-sm';
+    b.style.marginRight = '6px';
+    b.textContent = text;
+    b.addEventListener('click', handler);
+    return b;
+  }
+  var runName = exp.run_name || '';
+  actions.appendChild(actionButton('{{ _("Download PT") }}', function () {
+    downloadRunPt(exp.run_id || '', runName);
+  }));
+  var browseButton = actionButton('{{ _("View result folder") }}', function () {
+    openRunBrowser(exp.run_id || '', runName);
+  });
+  browseButton.setAttribute('data-browse-results', '1');
+  browseButton.setAttribute('data-run-id', exp.run_id || '');
+  actions.appendChild(browseButton);
+  var copyButton = actionButton('{{ _("Copy server path") }}', function () {
+    copyRunServerPath(exp.run_id || '', runName, copyButton);
+  });
+  copyButton.setAttribute('data-copy-server-path', '');
+  actions.appendChild(copyButton);
+  wrap.appendChild(actions);
   td.appendChild(wrap);
   tr.appendChild(td);
   return tr;
@@ -3737,7 +4093,23 @@ function _historyRow(exp) {
   ob.textContent = '{{ _("Open Detail") }}';
   ob.onclick = function (ev) { ev.stopPropagation(); showExperimentDetail(runId); };
   c12.appendChild(ob);
+  var pt = document.createElement('button');
+  pt.className = 'btn btn-outline btn-sm';
+  pt.textContent = 'PT';
+  pt.title = '{{ _("Download PT") }}';
+  pt.setAttribute('data-download-pt', '');
+  pt.addEventListener('click', function (ev) {
+    ev.stopPropagation();
+    downloadRunPt(runId, exp.run_name || '');
+  });
+  c12.appendChild(pt);
   row.appendChild(c12);
+  row.setAttribute('data-run-name', exp.run_name || '');
+  row.addEventListener('contextmenu', function (ev) {
+    ev.preventDefault();
+    ev.stopPropagation();
+    showHistoryContextMenu(ev, exp);
+  });
 
   var detail = _historyDetailRow(exp);
   detail.id = detailId;
@@ -4113,21 +4485,74 @@ document.querySelectorAll('.lang-btn').forEach(function(btn) {
 // ── Folder Browse (shared) ──
 // ── Browse Modal ──
 var _browseInputId = null;
+var _browseRequestToken = 0;
 
-function browseFolder(inputId) {
+function browseFolder(inputId, startPath) {
   _browseInputId = inputId;
   var input = document.getElementById(inputId);
   if (!input) return;
-  var path = input.value.trim() || '';
+  var explicitStart = typeof startPath === 'string';
+  var home = inputId === 'datasetPathInput' ? window._DATASET_BROWSE_HOME : null;
+  var path = explicitStart ? startPath : (input.value.trim() || '');
+  // A mounted, allowed Home is the dataset picker's stable click entry. Keep
+  // the existing field untouched until the operator confirms a selection.
+  if (!explicitStart && home) {
+    path = home;
+  } else if (!explicitStart && inputId === 'datasetPathInput' && !path && window._DATASET_BROWSE_START) {
+    path = window._DATASET_BROWSE_START;
+  }
+  var homeBtn = document.getElementById('browseHomeBtn');
+  if (homeBtn) homeBtn.style.display = home ? 'inline-flex' : 'none';
   var modal = document.getElementById('browseModal');
   modal.classList.add('show');
   _loadBrowsePath(path);
+}
+
+function _datasetQuickMessage(text, isError) {
+  var el = document.getElementById('datasetQuickMessage');
+  if (!el) return;
+  el.textContent = text || '';
+  el.style.display = text ? 'block' : 'none';
+  el.style.color = isError ? 'var(--destructive)' : 'var(--text-secondary)';
+}
+
+function selectDatasetQuick(selectEl) {
+  var input = document.getElementById('datasetPathInput');
+  if (!selectEl || !input) return;
+  var option = null;
+  for (var i = 0; i < selectEl.options.length; i++) {
+    if (selectEl.options[i].value === selectEl.value) { option = selectEl.options[i]; break; }
+  }
+  if (!option || !option.value) {
+    _datasetQuickMessage('', false);
+    return;
+  }
+  if (option.disabled || option.getAttribute('data-available') !== 'true') {
+    _datasetQuickMessage('{{ _("This registered dataset path is unavailable and cannot be selected.") }}', true);
+    return;
+  }
+  input.value = option.value;
+  _datasetQuickMessage('{{ _("Dataset path filled in. Review it and run Analyze when ready.") }}', false);
+}
+
+function openDatasetRoot() {
+  var root = window._DATASET_BROWSE_ROOT;
+  var input = document.getElementById('datasetPathInput');
+  if (!root || !input) return;
+  _datasetQuickMessage('', false);
+  browseFolder('datasetPathInput', root);
+}
+
+function browseDatasetHome() {
+  if (_browseInputId !== 'datasetPathInput' || !window._DATASET_BROWSE_HOME) return;
+  _loadBrowsePath(window._DATASET_BROWSE_HOME);
 }
 
 function closeBrowseModal(ev) {
   if (ev && ev.target !== ev.currentTarget) return;
   document.getElementById('browseModal').classList.remove('show');
   _browseInputId = null;
+  _browseRequestToken += 1;
 }
 
 function selectBrowseFolder() {
@@ -4141,12 +4566,17 @@ function selectBrowseFolder() {
 }
 
 function _loadBrowsePath(path) {
+  var token = ++_browseRequestToken;
   var body = document.getElementById('browseModalBody');
   var pathEl = document.getElementById('browseModalPath');
+  var serverEl = document.getElementById('browseModalServer');
   var selectBtn = document.getElementById('browseSelectBtn');
   pathEl.textContent = path || '(根目录)';
+  if (serverEl) serverEl.textContent = '';
   body.innerHTML = '<div class="browse-loading"><svg viewBox="0 0 24 24" style="width:18px;height:18px;stroke:currentColor;stroke-width:2;fill:none;" stroke-linecap="round" stroke-linejoin="round"><circle cx="12" cy="12" r="10" stroke-dasharray="30 70" stroke-dashoffset="0"><animate attributeName="stroke-dashoffset" values="0;100" dur="1s" repeatCount="indefinite"/></circle></svg> 加载中...</div>';
   selectBtn.disabled = true;
+  document.getElementById('browseModal').dataset.selectedPath = '';
+  body.classList.remove('browse-error');
 
   fetch('/api/browse-folder', {
     method: 'POST',
@@ -4155,6 +4585,7 @@ function _loadBrowsePath(path) {
   })
     .then(function(r) { return r.json(); })
     .then(function(data) {
+      if (token !== _browseRequestToken) return;
       if (data.error) {
         var errMsg = '{{ _("Folder browsing failed") }}: ' + (data.error || '');
         if (data.error_code) errMsg += ' (' + data.error_code + ')';
@@ -4163,6 +4594,10 @@ function _loadBrowsePath(path) {
         selectBtn.disabled = true;
         document.getElementById('browseModal').dataset.selectedPath = '';
         return;
+      }
+      if (serverEl) {
+        serverEl.textContent = data.server_path
+          ? '{{ _("Server location") }}: ' + data.server_path : '';
       }
       var html = '';
       if (data.parent !== null && data.parent !== undefined) {
@@ -4180,15 +4615,16 @@ function _loadBrowsePath(path) {
           var ep = _escapePath(e.path);
           html += '<div class="browse-item" onclick="_loadBrowsePath(\'' + ep + '\')"><span class="icon">📁</span><span class="name">' + _escapeHtml(e.name) + '</span></div>';
         }
-        if (!hasFolder) html += '<div class="browse-empty">(空目录)</div>';
+        if (!hasFolder) html += '<div class="browse-empty">{{ _("No subfolders (only folders are shown here)") }}</div>';
       }
-      if (!html) html = '<div class="browse-empty">(空目录)</div>';
+      if (!html) html = '<div class="browse-empty">{{ _("No subfolders (only folders are shown here)") }}</div>';
       body.innerHTML = html;
 
       document.getElementById('browseModal').dataset.selectedPath = path || data.path || '';
       selectBtn.disabled = false;
     })
     .catch(function(err) {
+      if (token !== _browseRequestToken) return;
       body.textContent = '{{ _("Folder browsing failed") }}: ' + err.message;
       body.classList.add('browse-error');
       selectBtn.disabled = true;
@@ -4203,6 +4639,518 @@ function _escapeHtml(s) {
   var d = document.createElement('div');
   d.textContent = s;
   return d.innerHTML;
+}
+
+// ── Result locations: copy / read-only browse (server identity only) ──
+var _artifactBrowser = {kind: null, id: null, runName: null, path: '', serverPath: ''};
+
+function _fallbackCopy(text) {
+  try {
+    var ta = document.createElement('textarea');
+    ta.value = String(text);
+    ta.style.position = 'fixed';
+    ta.style.left = '-9999px';
+    if (document.body) document.body.appendChild(ta);
+    if (ta.select) ta.select();
+    var copied = document.execCommand ? document.execCommand('copy') : false;
+    if (document.body && ta.parentNode) document.body.removeChild(ta);
+    return copied !== false;
+  } catch (err) {
+    return false;
+  }
+}
+
+function copyTextToClipboard(text, btn) {
+  if (!text) return;
+  var original = btn ? btn.textContent : null;
+  function done() {
+    if (!btn) return;
+    btn.textContent = '{{ _("Copied") }}';
+    window.setTimeout(function () { btn.textContent = original; }, 1500);
+  }
+  function failed() {
+    if (btn) btn.textContent = '{{ _("Copy failed") }}';
+  }
+  if (window.navigator && window.navigator.clipboard &&
+      window.navigator.clipboard.writeText) {
+    window.navigator.clipboard.writeText(String(text)).then(done, function () {
+      _fallbackCopy(text) ? done() : failed();
+    });
+    return;
+  }
+  _fallbackCopy(text) ? done() : failed();
+}
+
+function _artifactBrowserTitle() {
+  return _artifactBrowser.kind === 'snapshot'
+    ? '{{ _("Snapshot Files") }}' : '{{ _("Results directory") }}';
+}
+
+function _artifactBrowserUrl(relative) {
+  var id = encodeURIComponent(_artifactBrowser.id);
+  var params = [];
+  if (_artifactBrowser.kind === 'snapshot') {
+    if (relative) params.push('path=' + encodeURIComponent(relative));
+    return '/api/datasets/snapshots/' + id + '/files' +
+      (params.length ? '?' + params.join('&') : '');
+  }
+  if (relative) params.push('path=' + encodeURIComponent(relative));
+  if (_artifactBrowser.runName) {
+    params.push('run_name=' + encodeURIComponent(_artifactBrowser.runName));
+  }
+  return '/api/experiments/' + id + '/run-files' +
+    (params.length ? '?' + params.join('&') : '');
+}
+
+function _artifactEntryRow(entry, rootPath) {
+  var row = document.createElement('div');
+  row.style.cssText = 'padding:6px 4px; border-bottom:1px solid var(--muted); display:flex; gap:10px; align-items:center;';
+  var kind = document.createElement('span');
+  kind.textContent = entry.type === 'dir' ? '📁' : '📄';
+  row.appendChild(kind);
+  var name;
+  if (entry.type === 'dir') {
+    name = document.createElement('button');
+    name.type = 'button';
+    name.className = 'btn btn-outline btn-sm';
+    name.textContent = entry.name;
+    name.addEventListener('click', function () { _loadArtifactPath(entry.path); });
+  } else {
+    name = document.createElement('span');
+    name.textContent = entry.name;
+  }
+  name.style.wordBreak = 'break-all';
+  row.appendChild(name);
+  if (entry.type !== 'dir' && entry.size != null) {
+    var size = document.createElement('span');
+    size.className = 'text-muted';
+    size.style.marginLeft = 'auto';
+    size.style.fontSize = '11px';
+    size.textContent = String(entry.size) + ' B';
+    row.appendChild(size);
+  }
+  return row;
+}
+
+function _artifactShowError(text) {
+  var body = document.getElementById('artifactBrowserBody');
+  if (!body) return;
+  body.textContent = text || '{{ _("Request error") }}';
+  body.style.color = 'var(--destructive)';
+}
+
+function _loadArtifactPath(relative) {
+  var body = document.getElementById('artifactBrowserBody');
+  var pathEl = document.getElementById('artifactBrowserPath');
+  var serverEl = document.getElementById('artifactBrowserServer');
+  if (!body) return;
+  body.style.color = '';
+  body.textContent = '{{ _("Loading...") }}';
+  _artifactBrowser.path = relative || '';
+  fetch(_artifactBrowserUrl(relative))
+    .then(function (resp) {
+      return resp.json().then(function (data) { return {ok: resp.ok, data: data}; });
+    })
+    .then(function (r) {
+      if (!r.ok) {
+        _artifactShowError((r.data && r.data.error) || '{{ _("Request error") }}');
+        return;
+      }
+      var data = r.data || {};
+      var location = data.location || {};
+      var containerFull = (location.container_path || '') +
+        (data.path ? '/' + data.path : '');
+      if (pathEl) {
+        pathEl.textContent = '{{ _("Container location") }}: ' + containerFull;
+      }
+      var server = location.server_path || '';
+      var serverFull = server ? (server + (data.path ? '/' + data.path : '')) : '';
+      _artifactBrowser.serverPath = serverFull;
+      if (serverEl) {
+        serverEl.textContent = serverFull
+          ? '{{ _("Server location") }}: ' + serverFull
+          : '{{ _("Server path is not configured; contact operations.") }}';
+      }
+      var copyBtn = document.getElementById('artifactBrowserCopy');
+      if (copyBtn) {
+        // 只复制已配置且通过校验的服务器绝对路径；绝不退回容器路径。
+        copyBtn.disabled = !serverFull;
+        copyBtn.style.display = '';
+        copyBtn.onclick = function () {
+          if (_artifactBrowser.serverPath) {
+            copyTextToClipboard(_artifactBrowser.serverPath, copyBtn);
+          }
+        };
+      }
+      body.textContent = '';
+      if (data.path) {
+        var up = document.createElement('div');
+        up.style.cssText = 'padding:6px 4px; border-bottom:1px solid var(--muted);';
+        var upBtn = document.createElement('button');
+        upBtn.type = 'button';
+        upBtn.className = 'btn btn-outline btn-sm';
+        upBtn.textContent = '.. {{ _("Parent folder") }}';
+        upBtn.addEventListener('click', function () {
+          var parts = String(data.path).split('/');
+          parts.pop();
+          _loadArtifactPath(parts.join('/'));
+        });
+        up.appendChild(upBtn);
+        body.appendChild(up);
+      }
+      (data.entries || []).forEach(function (entry) {
+        body.appendChild(_artifactEntryRow(entry, data.path || ''));
+      });
+      if (!data.entries || !data.entries.length) {
+        var empty = document.createElement('div');
+        empty.className = 'text-muted';
+        empty.style.padding = '10px 4px';
+        empty.textContent = '—';
+        body.appendChild(empty);
+      }
+    })
+    .catch(function () { _artifactShowError('{{ _("Request error") }}'); });
+}
+
+function _openArtifactBrowser(kind, id, runName) {
+  var modal = document.getElementById('artifactBrowserModal');
+  if (!modal) return;
+  _artifactBrowser = {kind: kind, id: id, runName: runName || null,
+                      path: '', serverPath: ''};
+  var title = document.getElementById('artifactBrowserTitle');
+  if (title) title.textContent = _artifactBrowserTitle();
+  var pathEl = document.getElementById('artifactBrowserPath');
+  if (pathEl) pathEl.textContent = '';
+  var serverEl = document.getElementById('artifactBrowserServer');
+  if (serverEl) serverEl.textContent = '';
+  modal.style.display = 'flex';
+  _loadArtifactPath('');
+}
+
+function openSnapshotBrowser(snapshotId) {
+  _openArtifactBrowser('snapshot', snapshotId, null);
+}
+
+function openRunBrowser(runId, runName) {
+  _openArtifactBrowser('run', runId, runName || null);
+}
+
+function closeArtifactBrowser() {
+  var modal = document.getElementById('artifactBrowserModal');
+  if (modal) modal.style.display = 'none';
+}
+
+(function () {
+  var copyContainer = document.getElementById('snapshotCopyContainer');
+  if (copyContainer) {
+    copyContainer.addEventListener('click', function () {
+      copyTextToClipboard(copyContainer.getAttribute('data-copy-text'), copyContainer);
+    });
+  }
+  var copyServer = document.getElementById('snapshotCopyServer');
+  if (copyServer) {
+    copyServer.addEventListener('click', function () {
+      copyTextToClipboard(copyServer.getAttribute('data-copy-text'), copyServer);
+    });
+  }
+  var browse = document.getElementById('snapshotBrowseBtn');
+  if (browse) {
+    browse.addEventListener('click', function () {
+      openSnapshotBrowser(browse.getAttribute('data-snapshot-id'));
+    });
+  }
+})();
+
+function downloadRunPt(runId, runName) {
+  if (!runId) return;
+  var query = runName ? '?run_name=' + encodeURIComponent(runName) : '';
+  fetch('/api/experiments/' + encodeURIComponent(runId) +
+        '/best-pt-status' + query)
+    .then(function (resp) { return resp.json(); })
+    .then(function (data) {
+      if (data && data.available && data.download_url) {
+        window.location.href = data.download_url;
+      } else {
+        alert('{{ _("Download PT") }}: ' + _ptReasonText(data && data.reason_code));
+      }
+    })
+    .catch(function () {
+      alert('{{ _("Download PT") }}: {{ _("Result folder unavailable") }}');
+    });
+}
+
+var _SERVER_PATH_UNCONFIGURED = '{{ _("Server path is not configured; contact operations.") }}';
+
+// 只复制部署映射生成的服务器绝对路径。没有映射、缺少目标根或无法合法转换
+// 时给出明确提示并禁用复制，绝不退回复制容器路径/相对路径/空字符串。
+function _copyServerPathOrExplain(serverPath, btn) {
+  var text = String(serverPath || '');
+  if (!text) {
+    if (btn) {
+      btn.disabled = true;
+      btn.textContent = _SERVER_PATH_UNCONFIGURED;
+    } else {
+      alert(_SERVER_PATH_UNCONFIGURED);
+    }
+    return;
+  }
+  if (btn) {
+    btn.disabled = false;
+    btn.textContent = '{{ _("Copy server path") }}';
+  }
+  copyTextToClipboard(text, btn);
+}
+
+function copySnapshotPath(snapshotId, btn) {
+  if (!snapshotId) return;
+  fetch('/api/datasets/snapshots/' + encodeURIComponent(snapshotId) + '/location')
+    .then(function (resp) {
+      return resp.json().then(function (data) { return {ok: resp.ok, data: data}; });
+    })
+    .then(function (r) {
+      if (!r.ok) {
+        if (btn) btn.textContent = '{{ _("Result folder unavailable") }}';
+        return;
+      }
+      _copyServerPathOrExplain(r.data && r.data.server_path, btn);
+    })
+    .catch(function () { if (btn) btn.textContent = '{{ _("Copy failed") }}'; });
+}
+
+function copyRunServerPath(runId, runName, btn) {
+  if (!runId) return;
+  var query = runName ? '?run_name=' + encodeURIComponent(runName) : '';
+  fetch('/api/experiments/' + encodeURIComponent(runId) +
+        '/run-location' + query)
+    .then(function (resp) {
+      return resp.json().then(function (data) { return {ok: resp.ok, data: data}; });
+    })
+    .then(function (r) {
+      if (!r.ok) {
+        if (btn) btn.textContent = '{{ _("Result folder unavailable") }}';
+        return;
+      }
+      _copyServerPathOrExplain(r.data && r.data.server_path, btn);
+    })
+    .catch(function () {
+      if (btn) btn.textContent = '{{ _("Copy failed") }}';
+    });
+}
+
+// ── history row context menu (same actions as the visible buttons) ──
+var _historyContextMenu = null;
+
+function _closeHistoryContextMenu() {
+  if (_historyContextMenu && _historyContextMenu.parentNode) {
+    _historyContextMenu.parentNode.removeChild(_historyContextMenu);
+  }
+  _historyContextMenu = null;
+}
+
+function _contextMenuItem(label, handler) {
+  var item = document.createElement('div');
+  item.setAttribute('role', 'menuitem');
+  item.setAttribute('tabindex', '0');
+  item.textContent = label;
+  item.style.cssText = 'padding:7px 14px; cursor:pointer; font-size:13px; white-space:nowrap;';
+  item.addEventListener('mouseenter', function () { item.style.background = 'var(--accent-bg)'; });
+  item.addEventListener('mouseleave', function () { item.style.background = ''; });
+  item.addEventListener('click', function (ev) {
+    if (ev && ev.stopPropagation) ev.stopPropagation();
+    _closeHistoryContextMenu();
+    handler();
+  });
+  item.addEventListener('keydown', function (ev) {
+    if (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'Spacebar') {
+      ev.preventDefault();
+      _closeHistoryContextMenu();
+      handler();
+    }
+  });
+  return item;
+}
+
+function showHistoryContextMenu(ev, exp) {
+  _closeHistoryContextMenu();
+  var host = document.body || document.documentElement;
+  if (!host || !exp) return;
+  var menu = document.createElement('div');
+  menu.id = 'historyContextMenu';
+  menu.setAttribute('role', 'menu');
+  menu.style.cssText = 'position:fixed; z-index:1200; background:var(--surface); ' +
+    'border:1px solid var(--border); border-radius:8px; padding:4px 0; ' +
+    'box-shadow:0 10px 30px rgba(0,0,0,0.2); min-width:180px;';
+  var runId = exp.run_id || '';
+  var runName = exp.run_name || '';
+  menu.appendChild(_contextMenuItem('{{ _("Download PT") }}', function () {
+    downloadRunPt(runId, runName);
+  }));
+  menu.appendChild(_contextMenuItem('{{ _("View result folder") }}', function () {
+    openRunBrowser(runId, runName);
+  }));
+  menu.appendChild(_contextMenuItem('{{ _("Copy server path") }}', function () {
+    copyRunServerPath(runId, runName, null);
+  }));
+  menu.appendChild(_contextMenuItem('{{ _("Open snapshot") }}', function () {
+    openHistorySnapshot(runId);
+  }));
+  menu.appendChild(_contextMenuItem('{{ _("Open Detail") }}', function () {
+    showExperimentDetail(runId);
+  }));
+  var x = (ev && ev.clientX != null) ? ev.clientX : 0;
+  var y = (ev && ev.clientY != null) ? ev.clientY : 0;
+  menu.style.left = x + 'px';
+  menu.style.top = y + 'px';
+  host.appendChild(menu);
+  _historyContextMenu = menu;
+  var items = menu.children || [];
+  var menuIndex = 0;
+  function focusItem(index) {
+    menuIndex = Math.max(0, Math.min(items.length - 1, index));
+    if (items[menuIndex] && items[menuIndex].focus) items[menuIndex].focus();
+  }
+  menu.addEventListener('keydown', function (ev) {
+    if (ev.key === 'ArrowDown' || ev.key === 'Down') {
+      ev.preventDefault();
+      focusItem(menuIndex + 1);
+    } else if (ev.key === 'ArrowUp' || ev.key === 'Up') {
+      ev.preventDefault();
+      focusItem(menuIndex - 1);
+    } else if (ev.key === 'Enter' || ev.key === ' ' || ev.key === 'Spacebar') {
+      ev.preventDefault();
+      var item = items[menuIndex];
+      if (item && item.click) item.click();
+      else if (item && item.dispatch) item.dispatch('click', ev);
+    } else if (ev.key === 'Escape') {
+      ev.preventDefault();
+      _closeHistoryContextMenu();
+    }
+  });
+  focusItem(0);
+}
+
+function openHistorySnapshot(runId) {
+  fetch('/api/experiments/' + encodeURIComponent(runId))
+    .then(function (resp) { return resp.json(); })
+    .then(function (data) {
+      var snapshotId = data && data.dataset && data.dataset.snapshot_id;
+      if (snapshotId) openSnapshotBrowser(snapshotId);
+      else alert('{{ _("No snapshot is associated with this run.") }}');
+    })
+    .catch(function () { alert('{{ _("Request error") }}'); });
+}
+
+// Static server-rendered rows get the same menu through delegation; dynamic
+// rows stop propagation in their own listener, so the menu opens exactly once.
+(function () {
+  var body = document.getElementById('historyBody');
+  if (!body) return;
+  body.addEventListener('contextmenu', function (ev) {
+    var node = ev.target;
+    while (node && node !== body) {
+      if (node.tagName === 'TR' && node.getAttribute('data-run-id')) {
+        ev.preventDefault();
+        ev.stopPropagation();
+        showHistoryContextMenu(ev, {
+          run_id: node.getAttribute('data-run-id'),
+          run_name: node.getAttribute('data-run-name') || '',
+        });
+        return;
+      }
+      node = node.parentNode;
+    }
+  });
+  // Visible PT entry for the server-rendered rows; dynamic rows keep their own
+  // listener, which stops propagation before this delegation sees the click.
+  body.addEventListener('click', function (ev) {
+    var node = ev.target;
+    while (node && node !== body) {
+      if (node.tagName === 'BUTTON'
+          && node.getAttribute('data-download-pt') !== null) {
+        if (ev.stopPropagation) ev.stopPropagation();
+        downloadRunPt(node.getAttribute('data-run-id'),
+                      node.getAttribute('data-run-name') || '');
+        return;
+      }
+      node = node.parentNode;
+    }
+  });
+})();
+
+// Close the context menu on an outside click, scroll, resize or Escape.
+document.addEventListener('click', function () { _closeHistoryContextMenu(); });
+document.addEventListener('keydown', function (ev) {
+  if (ev.key === 'Escape') _closeHistoryContextMenu();
+});
+window.addEventListener('scroll', _closeHistoryContextMenu, true);
+window.addEventListener('resize', _closeHistoryContextMenu);
+
+// ── Manual training analysis: metric + AI result, same run, in place ──
+function _aiStatusLabel(status) {
+  if (status === 'ok') return '{{ _("Success") }}';
+  if (status === 'error' || status === 'failed') return '{{ _("Failed") }}';
+  if (status === 'disabled') return '{{ _("Not enabled") }}';
+  if (status === 'empty') return '{{ _("No content returned") }}';
+  if (status === 'none') return '{{ _("No adjustment suggested") }}';
+  return '{{ _("Not executed") }}';
+}
+
+function renderTrainingAnalysisCard(analysis) {
+  var box = document.getElementById('trainingAiAnalysis');
+  if (!box) return;
+  box.textContent = '';
+  if (!analysis) { box.classList.add('hidden'); return; }
+  box.classList.remove('hidden');
+
+  function block(text, opts) {
+    opts = opts || {};
+    var el = document.createElement(opts.pre ? 'pre' : 'div');
+    el.textContent = text;
+    if (opts.pre) {
+      el.style.whiteSpace = 'pre-wrap';
+      el.style.fontFamily = 'inherit';
+      el.style.fontSize = '12px';
+      el.style.margin = '4px 0 0 0';
+    } else {
+      el.style.fontSize = opts.size || '12px';
+      if (opts.marginTop) el.style.marginTop = opts.marginTop;
+      if (opts.muted) el.className = 'text-muted';
+    }
+    box.appendChild(el);
+    return el;
+  }
+
+  var title = document.createElement('div');
+  title.style.fontWeight = '600';
+  title.style.fontSize = '13px';
+  title.style.marginBottom = '4px';
+  title.textContent = '{{ _("Reference analysis (last manual analysis)") }}';
+  box.appendChild(title);
+  block('{{ _("This is a saved reference analysis from a previous manual run; it is not the current task or the final best result.") }}',
+    { muted: true });
+  block('{{ _("Run") }}: ' + (analysis.run_name || '—') + ' · ' +
+    (analysis.analyzed_at || '—'), { marginTop: '4px' });
+  var tc = analysis.training_conditions || {};
+  block('{{ _("Training conditions") }}: model=' + (tc.model || '—') +
+    ' · epochs=' + (tc.epochs == null ? '—' : tc.epochs) +
+    ' · imgsz=' + (tc.imgsz == null ? '—' : tc.imgsz) +
+    ' · batch=' + (tc.batch == null ? '—' : tc.batch),
+    { muted: true, marginTop: '2px' });
+
+  block('{{ _("Metrics analysis") }}: ' + _aiStatusLabel(analysis.metrics_status),
+    { marginTop: '6px' });
+  var llm = analysis.llm || {};
+  block('{{ _("AI diagnosis") }}: ' + _aiStatusLabel(llm.status) +
+    (llm.error ? ' — ' + llm.error : ''), { marginTop: '4px' });
+  if (llm.diagnosis) block(llm.diagnosis, { pre: true });
+  var sug = analysis.suggestion || {};
+  block('{{ _("Structured suggestion") }}: ' + _aiStatusLabel(sug.status) +
+    (sug.error ? ' — ' + sug.error : ''), { marginTop: '4px' });
+  if (sug.action) block(sug.action, { pre: true });
+  var vis = analysis.vision || {};
+  block('{{ _("Vision analysis") }}: ' + _aiStatusLabel(vis.status) +
+    (vis.error ? ' — ' + vis.error : ''), { marginTop: '4px' });
+  if (vis.text) block(vis.text, { pre: true });
 }
 
 // ── Dataset folder analyze ──
@@ -4227,9 +5175,15 @@ function analyzeDatasetFolder() {
       btn.disabled = false;
       btn.textContent = '{{ _("Analyze") }}';
       if (result.status === 'success') {
-        statusEl.textContent = '{{ _("Analysis complete!") }}';
+        var skipped = result.summary && result.summary.label_audit
+          ? result.summary.label_audit.skipped_images : 0;
+        statusEl.textContent = '{{ _("Analysis complete!") }}' +
+          (skipped ? ' · {{ _("Abnormal images") }} ' + skipped +
+            ' {{ _("will be skipped during training") }}' : '');
         statusEl.style.color = 'var(--success)';
-        setTimeout(function() { location.reload(); }, 1500);
+        // 成功只回到数据集报告场景（显式路由），不按进入时的 URL 整页重载：
+        // 从 /history 或根页经页签切过来时，旧行为会跳离结果。
+        setTimeout(function() { window.location.href = '/dataset'; }, 800);
       } else {
         statusEl.textContent = '{{ _("Error") }}: ' + (result.error || 'Unknown');
         if (result.error_code) statusEl.textContent += ' (' + result.error_code + ')';
@@ -4276,7 +5230,8 @@ function splitDataset() {
       var reused = result.reused ? ' {{ _("(reused existing snapshot)") }}' : '';
       statusEl.textContent = '{{ _("Snapshot created") }}' + reused + ': {{ _("Train") }} ' + result.train_count + ' / {{ _("Val") }} ' + result.val_count;
       statusEl.style.color = 'var(--success)';
-      setTimeout(function() { location.reload(); }, 2000);
+      // 快照创建成功后停留在数据集报告场景，新快照与位置由服务端重新渲染。
+      setTimeout(function() { window.location.href = '/dataset'; }, 1200);
     } else {
       statusEl.textContent = '{{ _("Snapshot creation failed") }}: ' + (result.error || 'Unknown');
       statusEl.style.color = 'var(--destructive)';
@@ -4291,15 +5246,237 @@ function splitDataset() {
 
 // ── Tuning SSE ──
 var tuningAbortController = null;
+// Subscription identity for the LLM tuning stream. It is deliberately separate
+// from the shared monitor's _streamGeneration: HPO formal-training monitoring
+// and LLM tuning never invalidate each other's stream.
+var _tuningStreamGeneration = 0;
+var _tuningStreamAlive = false;
+var _tuningStreamRunId = null;
+// Scene identity: incremented only when a new task is accepted or a different
+// run is adopted. Every asynchronous stop/status response is checked against it
+// so a late reply can never overwrite a newer task.
+var _tuningSceneToken = 0;
+var _activeLlmRunId = null;
+// One automatic read-only reattach per scene; further failures stay visible
+// with the stop/refresh entries instead of forming a tight reconnect loop.
+var _tuningReattachBudget = 1;
+
+function _streamLossUnknown() {
+  var tuningStatus = document.getElementById('tuningStatus');
+  var stopBtn = document.getElementById('stopTuningBtn');
+  var startBtn = document.getElementById('startTuningBtn');
+  if (tuningStatus) {
+    tuningStatus.textContent = '[{{ _("状态无法确认") }}] {{ _("State unknown: the connection was interrupted; the task may still be running. Use Refresh status or retry Stop.") }}';
+  }
+  _setTuningStatusRefreshVisible(true);
+  if (stopBtn) {
+    stopBtn.disabled = false;
+    stopBtn.style.display = 'inline-flex';
+  }
+  if (startBtn) startBtn.style.display = 'none';
+}
+
+// A transport EOF is not a terminal state. Query the server once (never a
+// tight reconnect loop): running -> one read-only reattach; terminal -> the
+// server's terminal projection; unknown -> keep the stop/refresh entries.
+function _queryAfterStreamLoss(generation, ctx) {
+  var token = _tuningSceneToken;
+  var runId = _activeLlmRunId;
+  var tuningStatus = document.getElementById('tuningStatus');
+  var stopBtn = document.getElementById('stopTuningBtn');
+  var startBtn = document.getElementById('startTuningBtn');
+  if (tuningStatus) {
+    tuningStatus.textContent = '[{{ _("连接中断") }}] {{ _("Connection interrupted; checking the server state...") }}';
+  }
+  _setTuningStatusRefreshVisible(true);
+  if (stopBtn) {
+    stopBtn.disabled = false;
+    stopBtn.style.display = 'inline-flex';
+  }
+  if (startBtn) startBtn.style.display = 'none';
+  fetch('/api/tuning/status')
+    .then(function(r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    })
+    .then(function(state) {
+      if (generation !== _tuningStreamGeneration) return;
+      if (token !== _tuningSceneToken) return;
+      if (!state || state.run_kind !== 'tuning') { _streamLossUnknown(); return; }
+      if (runId && state.run_id && state.run_id !== runId) return;
+      var currentRunId = state.run_id || runId;
+      if (state.running === true) {
+        if (!currentRunId) { _streamLossUnknown(); return; }
+        rememberTuningRun(currentRunId);
+        if (_tuningReattachBudget <= 0) { _streamLossUnknown(); return; }
+        _tuningReattachBudget -= 1;
+        _ensureTuningMonitoring(currentRunId, token);
+        if (tuningStatus) {
+          tuningStatus.textContent = '[{{ _("运行中") }}] {{ _("Connection interrupted; reconnected to the current task.") }}';
+        }
+        _setTuningStatusRefreshVisible(false);
+        if (stopBtn) {
+          stopBtn.disabled = false;
+          stopBtn.style.display = 'inline-flex';
+        }
+        if (startBtn) startBtn.style.display = 'none';
+        return;
+      }
+      _applyTuningTerminalState(state);
+      if (state.status === 'completed' && !_tuningStreamAlive && currentRunId) {
+        _restoreTuningRun(state);
+      }
+    })
+    .catch(function() {
+      // A rejected/HTTP-invalid/JSON-invalid status query belongs to the run
+      // that started it. If a newer task owns the page, this late failure must
+      // be inert — exactly like the success path above.
+      if (generation !== _tuningStreamGeneration) return;
+      if (token !== _tuningSceneToken) return;
+      if (runId && _activeLlmRunId && _activeLlmRunId !== runId) return;
+      if (!runId && _activeLlmRunId) return;
+      _streamLossUnknown();
+    });
+}
+
+function _ensureTuningMonitoring(runId, token) {
+  if (!runId || token !== _tuningSceneToken) return;
+  if (_tuningStreamAlive && _tuningStreamRunId === runId) return;
+  _restoreTuningRun({
+    run_id: runId, run_kind: 'tuning', running: true, status: 'running',
+    phase: 'executing', terminal_reason: null, last_event: null
+  });
+}
+
+function _stopUnconfirmed(runId, token, message) {
+  if (token !== _tuningSceneToken) return;
+  // The task may still be running: never offer a new start from an unknown
+  // state, and keep monitoring attached when possible.
+  _ensureTuningMonitoring(runId, token);
+  var tuningStatus = document.getElementById('tuningStatus');
+  var stopBtn = document.getElementById('stopTuningBtn');
+  var startBtn = document.getElementById('startTuningBtn');
+  if (tuningStatus) tuningStatus.textContent = '[{{ _("停止未确认") }}] ' + message;
+  // A later running event may replace the status line; the note keeps the
+  // failure visible so monitoring never looks like a confirmed stop.
+  _setTuningNote('{{ _("停止未确认") }}: ' + message);
+  _setTuningStatusRefreshVisible(true);
+  if (stopBtn) {
+    stopBtn.disabled = false;
+    stopBtn.style.display = 'inline-flex';
+  }
+  if (startBtn) startBtn.style.display = 'none';
+}
+
+function retryTuningStatus() {
+  var runId = _activeLlmRunId;
+  var token = _tuningSceneToken;
+  _tuningReattachBudget = 1;
+  var tuningStatus = document.getElementById('tuningStatus');
+  if (tuningStatus) tuningStatus.textContent = '[{{ _("运行中") }}] {{ _("Refreshing status...") }}';
+  return _confirmTuningStop({ ok: true, queryOnly: true }, runId, token);
+}
+
+function _applyTuningTerminalState(state) {
+  var tuningStatus = document.getElementById('tuningStatus');
+  var stopBtn = document.getElementById('stopTuningBtn');
+  var startBtn = document.getElementById('startTuningBtn');
+  _setTuningNote('');
+  _setTuningStatusRefreshVisible(false);
+  if (state && state.run_id) rememberTuningRun(state.run_id);
+  if (tuningStatus) {
+    tuningStatus.textContent = '[' + tuningStatusLabel(state.status) + '] ' +
+      (state.terminal_reason || state.status);
+  }
+  if (stopBtn) {
+    stopBtn.disabled = false;
+    stopBtn.style.display = 'none';
+  }
+  if (startBtn) startBtn.style.display = 'inline-flex';
+}
+
+function _confirmTuningStop(postResponse, runId, token) {
+  return fetch('/api/tuning/status')
+    .then(function(r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.json();
+    })
+    .then(function(state) {
+      if (token !== _tuningSceneToken) return;
+      if (!state || state.run_kind !== 'tuning') {
+        _stopUnconfirmed(runId, token,
+          '{{ _("Unable to confirm the server state; the task may still be running.") }}');
+        return;
+      }
+      if (runId && state.run_id && state.run_id !== runId) return;
+      var currentRunId = state.run_id || runId;
+      if (state.running === true) {
+        if (currentRunId) rememberTuningRun(currentRunId);
+        _ensureTuningMonitoring(currentRunId, token);
+        var queryOnly = postResponse.queryOnly === true;
+        var noteText = queryOnly
+          ? '{{ _("The server is still running this task; monitoring continues.") }}'
+          : (postResponse.ok
+            ? '{{ _("Stop requested; the server is still running this task. Monitoring continues.") }}'
+            : '{{ _("停止未确认") }}: {{ _("The server is still running this task; monitoring and the stop entry are kept.") }}');
+        _setTuningNote(noteText);
+        _setTuningStatusRefreshVisible(queryOnly || !postResponse.ok);
+        var tuningStatus = document.getElementById('tuningStatus');
+        var stopBtn = document.getElementById('stopTuningBtn');
+        if (tuningStatus) {
+          tuningStatus.textContent = queryOnly
+            ? '[{{ _("运行中") }}] {{ _("The server is still running this task; monitoring continues.") }}'
+            : (postResponse.ok
+              ? '[{{ _("运行中") }}] {{ _("Stop requested; the server is still running this task. Monitoring continues.") }}'
+              : '[{{ _("停止未确认") }}] {{ _("The server is still running this task; monitoring and the stop entry are kept.") }}');
+        }
+        if (stopBtn) {
+          stopBtn.disabled = false;
+          stopBtn.style.display = 'inline-flex';
+        }
+        return;
+      }
+      // Only the server's terminal state may show a cancelled/completed result.
+      _applyTuningTerminalState(state);
+      if (state.status === 'completed' && !_tuningStreamAlive && currentRunId) {
+        _restoreTuningRun(state);
+      }
+    })
+    .catch(function() {
+      if (token !== _tuningSceneToken) return;
+      _stopUnconfirmed(runId, token,
+        '{{ _("Unable to confirm the server state; the task may still be running.") }}');
+    });
+}
 
 function stopTuning() {
-  // Abort the SSE connection on the client side
-  if (tuningAbortController) {
-    tuningAbortController.abort();
-    tuningAbortController = null;
+  // The stop request is only a request. Monitoring stays attached until the
+  // server confirms a terminal state; a failed request or status query restores
+  // the stop entry instead of dropping control of a running task.
+  var runId = _activeLlmRunId;
+  var token = _tuningSceneToken;
+  _tuningReattachBudget = 1;
+  _setTuningNote('');
+  var tuningStatus = document.getElementById('tuningStatus');
+  var stopBtn = document.getElementById('stopTuningBtn');
+  if (stopBtn) {
+    stopBtn.disabled = true;
+    stopBtn.style.display = 'inline-flex';
   }
-  // Tell the server to cancel
-  fetch('/tuning/stop', { method: 'POST' }).catch(function(){});
+  if (tuningStatus) {
+    tuningStatus.textContent = '[{{ _("运行中") }}] {{ _("Requesting stop...") }}';
+  }
+  fetch('/tuning/stop', { method: 'POST' })
+    .then(function(r) {
+      return r.json()
+        .then(function(body) { return { ok: r.ok, status: r.status, body: body }; },
+              function() { return { ok: false, status: r.status, body: null }; });
+    })
+    .catch(function() { return { ok: false, status: 0, body: null }; })
+    .then(function(res) {
+      if (token !== _tuningSceneToken) return;
+      return _confirmTuningStop(res, runId, token);
+    });
 }
 
 function _closeBestReport(ev) {
@@ -4565,21 +5742,779 @@ function makeSseConsumer() {
   };
 }
 
+// ── END S1.1 shared log-layering helpers ──
+// ── LLM tuning: one renderer and one event pipeline shared by the live start
+// stream and the read-only recovery stream. The recovery path only ever reads
+// server state; it never POSTs /tuning/start and never asks for new analysis.
+var tuningRenderer = makeLogRenderer(
+  document.getElementById('tuningLog'),
+  document.getElementById('tuningFullLog'),
+  MAX_DEFAULT_LOG_LINES,
+  MAX_FULL_LOG_LINES
+);
+
+function tuningUpdatePipeline(step) {
+  var steps = ['perception', 'decision', 'guardrails', 'execute', 'probe'];
+  var pipeline = document.getElementById('pipelineIndicator');
+  if (!pipeline) return;
+  var stepEls = pipeline.querySelectorAll('.pipeline-step');
+
+  if (step === 'complete') {
+    for (var i = 0; i < stepEls.length; i++) {
+      stepEls[i].className = 'pipeline-step done';
+    }
+    var probeResult = document.getElementById('probeResult');
+    if (probeResult) {
+      probeResult.classList.add('passed');
+      probeResult.style.display = 'flex';
+    }
+    return;
+  }
+
+  var stepIdx = steps.indexOf(step);
+  if (stepIdx < 0) return;
+  for (var j = 0; j < stepEls.length; j++) {
+    var el = stepEls[j];
+    var s = el.getAttribute('data-step');
+    var si = steps.indexOf(s);
+    if (si < stepIdx) el.className = 'pipeline-step done';
+    else if (si === stepIdx) el.className = 'pipeline-step active';
+    else el.className = 'pipeline-step';
+  }
+}
+
+function tuningShowParamChanges(params) {
+  var container = document.getElementById('paramChanges');
+  var content = document.getElementById('paramChangesContent');
+  if (!container || !content) return;
+  if (!params || Object.keys(params).length === 0) {
+    container.classList.add('hidden');
+    return;
+  }
+  container.classList.remove('hidden');
+
+  if (params['_keep_params']) {
+    var reason = params['reason'] || 'AI 判断无需调整超参数，使用原有参数继续训练';
+    content.innerHTML = '<div style="padding:8px 12px; background:var(--warning-bg); border:1px solid var(--accent-border); border-radius:6px; font-size:13px; color:#92400E;">⚠️ ' + reason + '</div>';
+    container.style.background = 'transparent';
+    container.style.border = 'none';
+    return;
+  }
+  container.style.background = '#FFFBEB';
+  container.style.border = '1px solid #FDE68A';
+
+  var html = '<table>';
+  var overrides = params['_overrides'] || null;
+  for (var k in params) {
+    if (k === 'diagnosis' || k === 'action' || k === '_overrides') continue;
+    html += '<tr><td class="param-name">' + k + '</td><td class="param-arrow">=</td><td class="param-new">' + params[k] + '</td></tr>';
+  }
+  html += '</table>';
+  if (overrides) {
+    html += '<div style="margin-top:6px; font-weight:600; font-size:11px; color:var(--text-secondary);">训练配置变更:</div>';
+    html += '<table>';
+    for (var ok in overrides) {
+      html += '<tr><td class="param-name">' + ok + '</td><td class="param-arrow">=</td><td class="param-new">' + overrides[ok] + '</td></tr>';
+    }
+    html += '</table>';
+  }
+  content.innerHTML = html;
+}
+
+function tuningShowReferenceDatasetInfo(data, ctx) {
+  var info = document.getElementById('referenceDatasetInfo');
+  var err = document.getElementById('referenceDatasetError');
+  if (!info || !err) return;
+  info.classList.add('hidden');
+  err.classList.add('hidden');
+  if (data.executable && data.reference_dataset) {
+    var rd = data.reference_dataset;
+    var resLabel = (rd.resolution_source === 'sqlite') ? '{{ _("SQLite") }}' : '{{ _("参考运行快照") }}';
+    document.getElementById('refDsRun').textContent = rd.reference_run || '—';
+    document.getElementById('refDsName').textContent = rd.dataset_display_name || rd.snapshot_short_id || '—';
+    document.getElementById('refDsSnapshot').textContent = rd.snapshot_short_id || '—';
+    document.getElementById('refDsSource').textContent = resLabel;
+    info.classList.remove('hidden');
+  } else if (!data.executable) {
+    ctx.planNotExecutable = true;
+    document.getElementById('referenceDatasetErrorText').textContent =
+      (data.error_code ? '[' + data.error_code + '] ' : '') + (data.error || '{{ _("计划不可执行") }}');
+    err.classList.remove('hidden');
+  }
+}
+
+function tuningStatusLabel(status) {
+  var map = {
+    completed: '{{ _("完成") }}',
+    failed: '{{ _("失败") }}',
+    cancelled: '{{ _("已取消") }}',
+    interrupted: '{{ _("中断") }}',
+    unknown: '{{ _("状态无法确认") }}',
+    running: '{{ _("运行中") }}',
+    starting: '{{ _("运行中") }}'
+  };
+  return map[status] || status || '{{ _("状态无法确认") }}';
+}
+
+function renderTuningResultCard(result) {
+  result = result || {};
+  if (result.best_iteration == null) return false;
+  var bestDiv = document.getElementById('bestResult');
+  var bestContent = document.getElementById('bestResultContent');
+  var bestTitle = document.getElementById('bestResultTitle');
+  if (!bestDiv || !bestContent) return false;
+  var metrics = result.best_metrics || {};
+  var evalLabel = result.eval_mode === 'quick' ? '{{ _("综合评分（快速）") }}' : '{{ _("综合评分（全面）") }}';
+  var refInfo = result.reference_baseline || {};
+  var keptBaseline = result.kept_reference_baseline === true;
+  var overallName = keptBaseline
+    ? (refInfo.run_name || result.baseline_run || '')
+    : (result.best_train_name || '');
+  var overallNameHtml = _escapeHtml(overallName);
+  var bestTrainNameHtml = _escapeHtml(result.best_train_name || '');
+  var cs = null;
+  if (keptBaseline) {
+    cs = (refInfo.score != null) ? refInfo.score : result.baseline_score;
+  } else if (result.eval_mode === 'quick') {
+    cs = (metrics.mAP50 || 0) * 0.6 + (metrics.mAP50_95 || 0) * 0.4;
+  } else {
+    cs = (metrics.mAP50 || 0) * 0.35 + (metrics.mAP50_95 || 0) * 0.25 + (metrics.precision || 0) * 0.20 + (metrics.recall || 0) * 0.20;
+  }
+  if (bestTitle) {
+    bestTitle.textContent = keptBaseline
+      ? '⭐ {{ _("Overall best: original reference run") }}'
+      : '⭐ {{ _("Best Iteration") }}';
+  }
+  bestContent.innerHTML =
+    '<div style="margin-bottom:6px;">' +
+      (keptBaseline
+        ? '<span style="font-weight:600;">{{ _("Overall best: original reference run") }}</span>' +
+          '<span style="margin-left:8px;">' + overallNameHtml + '</span>'
+        : '<span style="font-weight:600;">{{ _("Iteration") }} #' + result.best_iteration + '</span>' +
+          '<span class="text-muted" style="margin-left:8px;">(' + bestTrainNameHtml + ')</span>') +
+    '</div>' +
+    '<div style="margin-bottom:6px;">' +
+      '<span style="font-weight:600;">' + evalLabel + ':</span> ' + (cs != null ? Number(cs).toFixed(4) : '-') +
+    '</div>' +
+    (result.train_ratio_percent != null
+      ? '<div style="font-size:12px; margin-bottom:4px;" class="text-muted">' +
+          '{{ _("Training data ratio") }}: ' + result.train_ratio_percent + '%' +
+          (result.train_subset
+            ? '（' + result.train_subset.selected_count + '/' + result.train_subset.train_total +
+              ' {{ _("train samples; validation split complete") }}）'
+            : '（{{ _("full train split") }}）') +
+          (result.train_ratio_percent < 100
+            ? ' · {{ _("Tuning on a subset; training conditions differ from a full-train reference, so score differences cannot be attributed to parameters alone.") }}'
+            : '') +
+        '</div>'
+      : '<div style="font-size:12px; margin-bottom:4px;" class="text-muted">' +
+          '{{ _("Training data ratio") }}: {{ _("unknown (not recorded in history)") }}' +
+        '</div>') +
+    (result.training_conditions
+      ? '<div style="font-size:12px; margin-bottom:4px;" class="text-muted">' +
+          '{{ _("Confirmed training conditions") }}: model=' +
+            _escapeHtml(result.training_conditions.model_name || '—') +
+            ' · imgsz=' + (result.training_conditions.imgsz == null ? '—' : result.training_conditions.imgsz) +
+            ' · batch=' + (result.training_conditions.batch == null ? '—' : result.training_conditions.batch) +
+            (result.training_conditions.differences &&
+             Object.keys(result.training_conditions.differences).length
+              ? ' · {{ _("differ from the reference run") }}'
+              : '') +
+        '</div>'
+      : '') +
+    (keptBaseline
+      ? '<div style="font-size:12px; margin-bottom:4px;" class="text-muted">' +
+          '{{ _("Best tuning round") }}: {{ _("Iteration") }} #' + result.best_iteration +
+          ' (' + bestTrainNameHtml + ')' +
+        '</div>'
+      : '') +
+    '<div style="display:grid; grid-template-columns:1fr 1fr; gap:4px 16px; margin-bottom:8px; font-size:13px;">' +
+      '<div><span class="text-muted">mAP50:</span> <strong>' + (metrics.mAP50 != null ? metrics.mAP50.toFixed(4) : '-') + '</strong></div>' +
+      '<div><span class="text-muted">mAP50-95:</span> <strong>' + (metrics.mAP50_95 != null ? metrics.mAP50_95.toFixed(4) : '-') + '</strong></div>' +
+      '<div><span class="text-muted">Precision:</span> <strong>' + (metrics.precision != null ? metrics.precision.toFixed(4) : '-') + '</strong></div>' +
+      '<div><span class="text-muted">Recall:</span> <strong>' + (metrics.recall != null ? metrics.recall.toFixed(4) : '-') + '</strong></div>' +
+    '</div>' +
+    '<div style="font-size:13px; margin-bottom:8px;">' +
+      '<span class="text-muted">{{ _("Final summary TXT") }}:</span> ' + (result.final_summary_status === 'generated' ? '{{ _("TXT saved") }}' : (result.final_summary_status === 'failed' ? '{{ _("TXT save failed") }}' : '{{ _("Not generated") }}')) +
+      '<span style="margin-left:14px;" class="text-muted">{{ _("AI closing summary") }}:</span> ' + (result.llm_summary_status === 'ok' ? '{{ _("AI summary available") }}' : (result.llm_summary_status === 'failed' ? '{{ _("AI summary unavailable") }}' : '{{ _("Not generated") }}')) +
+    '</div>' +
+    '<button class="btn btn-outline btn-sm" data-train-name="' + encodeURIComponent(overallName) + '" onclick="loadBestReport(decodeURIComponent(this.dataset.trainName))">{{ _("View full analysis") }}</button>' +
+    ' <button class="btn btn-outline btn-sm" id="llmBestPtBtn" disabled>{{ _("Download PT") }}</button>' +
+    ' <button class="btn btn-outline btn-sm" id="llmBestBrowseBtn" disabled>{{ _("View result folder") }}</button>' +
+    ' <span id="llmBestPtNote" class="text-muted" style="font-size:12px; margin-left:6px;"></span>';
+  var saveBtn = document.getElementById('saveReportBtn');
+  if (saveBtn) saveBtn.setAttribute('data-train-name', overallName);
+  var ptBtn = document.getElementById('llmBestPtBtn');
+  var ptNote = document.getElementById('llmBestPtNote');
+  var browseBtn = document.getElementById('llmBestBrowseBtn');
+  if (keptBaseline) {
+    if (ptNote) ptNote.textContent = '{{ _("The overall best is the original reference run; download it from History.") }}';
+    if (browseBtn) browseBtn.title = '{{ _("Overall best is the reference run") }}';
+  } else {
+    if (browseBtn && _activeLlmRunId && result.best_train_name) {
+      browseBtn.addEventListener('click', function () {
+        openRunBrowser(_activeLlmRunId, result.best_train_name || '');
+      });
+    }
+    _loadBestPtStatus(_activeLlmRunId, result.best_train_name || '', ptBtn, ptNote,
+                      browseBtn);
+  }
+  bestDiv.classList.remove('hidden');
+  return true;
+}
+
+function _ptReasonText(code) {
+  if (code === 'RUN_NOT_COMPLETED') return '{{ _("Run not completed") }}';
+  if (code === 'BEST_PT_MISSING') return '{{ _("No best.pt available") }}';
+  if (code === 'BEST_PT_NOT_ALLOWED') return '{{ _("The weight path is not safe to download.") }}';
+  if (code === 'RUN_DIR_UNAVAILABLE') return '{{ _("Result folder unavailable") }}';
+  return code ? ('{{ _("No best.pt available") }} (' + code + ')') : '{{ _("No best.pt available") }}';
+}
+
+function _loadBestPtStatus(runId, runName, btn, note, browseBtn) {
+  if (!btn) return;
+  function disableBrowse(reason) {
+    if (!browseBtn) return;
+    browseBtn.disabled = true;
+    browseBtn.title = reason || '{{ _("Result folder unavailable") }}';
+  }
+  if (!runId || !runName) {
+    btn.disabled = true;
+    disableBrowse();
+    if (note) note.textContent = '{{ _("Result folder unavailable") }}';
+    return;
+  }
+  fetch('/api/experiments/' + encodeURIComponent(runId) +
+        '/best-pt-status?run_name=' + encodeURIComponent(runName))
+    .then(function (resp) { return resp.json(); })
+    .then(function (data) {
+      if (data && data.available && data.download_url) {
+        btn.disabled = false;
+        btn.addEventListener('click', function () {
+          window.location.href = data.download_url;
+        });
+        if (browseBtn) browseBtn.disabled = false;
+        if (note) note.textContent = '';
+      } else {
+        btn.disabled = true;
+        var code = data && data.reason_code;
+        // 结果目录无法确认时“查看结果目录”同样不可用并给出稳定原因；
+        // 只是缺 best.pt 的运行仍可浏览。
+        if (code === 'RUN_DIR_UNAVAILABLE' || code === 'EXPERIMENT_NOT_FOUND') {
+          disableBrowse(_ptReasonText(code));
+        } else if (browseBtn) {
+          browseBtn.disabled = false;
+        }
+        if (note) note.textContent = _ptReasonText(code);
+      }
+    })
+    .catch(function () {
+      btn.disabled = true;
+      disableBrowse();
+      if (note) note.textContent = '{{ _("Result folder unavailable") }}';
+    });
+}
+
+// A new or different task owns the results area from that moment on. The old
+// best-result card, its report targets, the old recovery note and the
+// server-rendered analysis cards must never be mistaken for the new task's
+// facts. History logs stay visible; the task boundary is logged separately.
+function _resetTuningResultOwnership() {
+  var bestDiv = document.getElementById('bestResult');
+  var bestContent = document.getElementById('bestResultContent');
+  var bestTitle = document.getElementById('bestResultTitle');
+  if (bestContent) bestContent.innerHTML = '';
+  if (bestTitle) bestTitle.textContent = '⭐ {{ _("Best Iteration") }}';
+  if (bestDiv) bestDiv.classList.add('hidden');
+  var saveBtn = document.getElementById('saveReportBtn');
+  if (saveBtn) saveBtn.removeAttribute('data-train-name');
+  var note = document.getElementById('tuningRecoveryNote');
+  if (note) {
+    note.textContent = '';
+    note.classList.add('hidden');
+  }
+  _setTuningStatusRefreshVisible(false);
+  ['paramChanges', 'referenceDatasetInfo', 'referenceDatasetError',
+   'llmAnalysisCard', 'visionAnalysisCard', 'trainingSummaryCard'].forEach(function (id) {
+    var el = document.getElementById(id);
+    if (el) el.classList.add('hidden');
+  });
+  var pipeline = document.getElementById('pipelineIndicator');
+  if (pipeline) {
+    var steps = pipeline.querySelectorAll('.pipeline-step');
+    for (var i = 0; i < steps.length; i++) steps[i].className = 'pipeline-step';
+  }
+}
+
+var TUNING_RUN_KEY = 'autoTune.lastTuningRunId';
+var TUNING_RUN_RE = /^tuning:[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+// Terminal statuses whose persisted identity is authoritative for recovery.
+// `unknown` is deliberately excluded: it cannot prove a real result.
+var TERMINAL_TUNING_STATUSES = ['completed', 'failed', 'cancelled', 'interrupted'];
+
+function rememberTuningRun(runId) {
+  try {
+    if (runId && TUNING_RUN_RE.test(String(runId))) {
+      window.localStorage.setItem(TUNING_RUN_KEY, String(runId));
+    } else {
+      window.localStorage.removeItem(TUNING_RUN_KEY);
+    }
+  } catch (err) { /* storage disabled: recovery is optional */ }
+}
+
+function readStoredTuningRun() {
+  var stored = null;
+  try { stored = window.localStorage.getItem(TUNING_RUN_KEY); } catch (err) { stored = null; }
+  if (!stored) return null;
+  if (!TUNING_RUN_RE.test(stored)) { rememberTuningRun(null); return null; }
+  return stored;
+}
+
+function _setTuningNote(text) {
+  var note = document.getElementById('tuningRecoveryNote');
+  if (!note) return;
+  note.textContent = text || '';
+  if (text) note.classList.remove('hidden');
+  else note.classList.add('hidden');
+}
+
+function _setTuningStatusRefreshVisible(visible) {
+  var btn = document.getElementById('tuningStateRefreshBtn');
+  if (!btn) return;
+  btn.style.display = visible ? 'inline-flex' : 'none';
+}
+
+function _showTuningNoReportNote(ctx) {
+  if (!ctx || !ctx.noteEl) return;
+  ctx.noteEl.textContent = '{{ _("No report is available for this task; the analysis may not have been generated. Check the training monitor or history.") }}';
+  ctx.noteEl.classList.remove('hidden');
+}
+
+function applyTuningStatusEvent(data, ctx) {
+  var tuningStatus = document.getElementById('tuningStatus');
+  var stopBtn = document.getElementById('stopTuningBtn');
+  var startBtn = document.getElementById('startTuningBtn');
+  if (!tuningStatus) return;
+  if (data.status === 'cancelled') {
+    ctx.terminalSeen = true;
+    tuningStatus.textContent = '[{{ _("已取消") }}] ' + (data.message || '{{ _("Training stopped") }}');
+    if (stopBtn) stopBtn.style.display = 'none';
+    if (startBtn) startBtn.style.display = 'inline-flex';
+    refreshRunState();
+    _showTuningNoReportNote(ctx);
+  } else if (data.status === 'error' || data.status === 'failed') {
+    ctx.terminalSeen = true;
+    tuningStatus.textContent = '[{{ _("失败") }}] ' + data.message;
+    if (stopBtn) stopBtn.style.display = 'none';
+    if (startBtn) startBtn.style.display = 'inline-flex';
+    refreshRunState();
+    _showTuningNoReportNote(ctx);
+  } else if (data.status === 'done' || data.status === 'completed' || data.status === 'interrupted') {
+    ctx.terminalSeen = true;
+    tuningStatus.textContent = data.status === 'interrupted'
+      ? '[{{ _("中断") }}] ' + (data.message || '{{ _("状态无法确认") }}')
+      : '[{{ _("完成") }}] {{ _("Tuning complete") }}';
+    if (stopBtn) stopBtn.style.display = 'none';
+    if (startBtn) startBtn.style.display = 'inline-flex';
+    refreshRunState();
+    var rendered = renderTuningResultCard(data.result || {});
+    if (!rendered) _showTuningNoReportNote(ctx);
+  } else if (data.status === 'running' || data.status === 'starting') {
+    if (ctx.planNotExecutable) {
+      tuningStatus.textContent = '[{{ _("计划不可执行") }}] ' + data.message;
+    } else {
+      tuningStatus.textContent = '[{{ _("运行中") }}] ' + data.message;
+    }
+  }
+}
+
+function _handleTuningEvent(data, ctx) {
+  if (data.run_id) {
+    rememberTuningRun(data.run_id);
+    if (TUNING_RUN_RE.test(String(data.run_id))) {
+      _activeLlmRunId = data.run_id;
+      // A start stream only learns its run id from the first event; record it
+      // so a stop/status check does not mistake the live stream for a dead one.
+      if (_tuningStreamAlive) _tuningStreamRunId = data.run_id;
+    }
+  }
+  if (data.event === 'training_log') {
+    if (data.message != null) ctx.renderer.pushDefault(data.message, cssClassFor(data));
+    if (data.detail != null) ctx.renderer.pushFull(data.detail, cssClassFor(data));
+    return;
+  }
+  if (data.event === 'log_persistence_error') {
+    ctx.renderer.pushDefault(data.message, 'warn');
+    return;
+  }
+  if (data.event === 'reference_dataset') {
+    ctx.renderer.pushDefault(data.message, data.executable ? 'info' : 'warning');
+    tuningShowReferenceDatasetInfo(data, ctx);
+    return;
+  }
+  if (data.event === 'replay_truncated') {
+    ctx.renderer.pushDefault(data.message || '部分历史日志不可重放，当前运行仍在继续', 'warning');
+    return;
+  }
+  ctx.renderer.pushDefault(data.message, data.level || 'info');
+  if (data.step) {
+    tuningUpdatePipeline(data.step);
+    if (data.step === 'iteration_start') {
+      var paramChanges = document.getElementById('paramChanges');
+      if (paramChanges) paramChanges.classList.add('hidden');
+    }
+  }
+  if (data.params) tuningShowParamChanges(data.params);
+  applyTuningStatusEvent(data, ctx);
+}
+
+async function consumeTuningStream(reader, ctx) {
+  var consumer = makeSseConsumer();
+  while (true) {
+    var r = await reader.read();
+    if (r.done) {
+      if (ctx.renderer) ctx.renderer.flushAll();
+      return;
+    }
+    consumer(r.value, function(data) {
+      if (ctx.generation !== _tuningStreamGeneration) return;
+      if (ctx.runId && data.run_id && data.run_id !== ctx.runId) return;
+      _handleTuningEvent(data, ctx);
+    });
+  }
+}
+
+function _restoreTuningRun(state) {
+  if (!state || !state.run_id) return;
+  var tuningProgress = document.getElementById('tuningProgress');
+  var tuningStatus = document.getElementById('tuningStatus');
+  var stopBtn = document.getElementById('stopTuningBtn');
+  var startBtn = document.getElementById('startTuningBtn');
+  var noteEl = document.getElementById('tuningRecoveryNote');
+  var differentRun = state.run_id !== _activeLlmRunId;
+  if (differentRun) {
+    // A different run owns the results area: switch ownership before any of its
+    // facts arrive, so the previous run's card targets can never be reused.
+    _tuningSceneToken += 1;
+    _resetTuningResultOwnership();
+    tuningRenderer.pushDefault(
+      '--- {{ _("Restored task") }} ' + String(state.run_id).slice(7, 15) + ' ---', 'dim');
+  }
+  _activeLlmRunId = state.run_id;
+  _setTuningStatusRefreshVisible(false);
+  if (tuningProgress) tuningProgress.classList.remove('hidden');
+  if (noteEl) {
+    noteEl.textContent = state.running
+      ? '{{ _("Current task restored. This is a read-only replay; no training or analysis was started.") }}'
+      : '';
+    noteEl.classList.toggle('hidden', !!state.running);
+  }
+  if (tuningStatus) {
+    tuningStatus.textContent = state.running
+      ? '[{{ _("运行中") }}] {{ _("Restoring the current task from the server...") }}'
+      : '[' + tuningStatusLabel(state.status) + '] ' + (state.terminal_reason || state.status);
+  }
+  if (stopBtn) {
+    stopBtn.disabled = false;
+    stopBtn.style.display = state.running ? 'inline-flex' : 'none';
+  }
+  if (startBtn) startBtn.style.display = state.running ? 'none' : 'inline-flex';
+
+  var previous = tuningAbortController;
+  if (previous) { try { previous.abort(); } catch (err) { /* already closed */ } }
+  var controller = new AbortController();
+  tuningAbortController = controller;
+  var generation = ++_tuningStreamGeneration;
+  var ctx = {
+    generation: generation,
+    runId: state.run_id,
+    renderer: tuningRenderer,
+    planNotExecutable: false,
+    terminalSeen: false,
+    noteEl: noteEl
+  };
+  _tuningStreamAlive = true;
+  _tuningStreamRunId = state.run_id;
+  fetch('/api/runs/' + encodeURIComponent(state.run_id) + '/stream?after_seq=0',
+        { signal: controller.signal })
+    .then(function(r) {
+      if (!r.ok) throw new Error('HTTP ' + r.status);
+      return r.body.getReader();
+    })
+    .then(function(reader) { return consumeTuningStream(reader, ctx); })
+    .then(function() {
+      if (generation !== _tuningStreamGeneration) return;
+      _tuningStreamAlive = false;
+      _tuningStreamRunId = null;
+      tuningRenderer.flushAll();
+      if (!ctx.terminalSeen) {
+        if (stopBtn) { stopBtn.disabled = false; stopBtn.style.display = 'inline-flex'; }
+        if (startBtn) startBtn.style.display = 'none';
+        _setTuningStatusRefreshVisible(true);
+        _queryAfterStreamLoss(generation, ctx);
+      }
+    })
+    .catch(function(err) {
+      if (generation !== _tuningStreamGeneration) return;
+      _tuningStreamAlive = false;
+      _tuningStreamRunId = null;
+      if (stopBtn) { stopBtn.disabled = false; stopBtn.style.display = 'inline-flex'; }
+      if (startBtn) startBtn.style.display = 'none';
+      _setTuningStatusRefreshVisible(true);
+      if (err.name === 'AbortError') tuningRenderer.pushDefault('{{ _("连接中断") }}', 'warn');
+      _queryAfterStreamLoss(generation, ctx);
+    });
+}
+
+window.initTuningRecovery = function () {
+  var stored = readStoredTuningRun();
+  var initToken = _tuningSceneToken;
+  _tuningReattachBudget = 1;
+  return fetch('/api/tuning/status')
+    .then(function(r) { return r.json(); })
+    .catch(function() { return null; })
+    .then(function(state) {
+      // A task accepted while this initial query was in flight owns the page.
+      if (initToken !== _tuningSceneToken) return null;
+      if (!state || state.run_kind !== 'tuning' || !TUNING_RUN_RE.test(String(state.run_id || ''))) {
+        if (stored) rememberTuningRun(null);
+        return null;
+      }
+      if (state.running === true) {
+        // The server is authoritative: adopt its run even if the stored id is
+        // stale or missing. Nothing is started by adopting it.
+        rememberTuningRun(state.run_id);
+        _restoreTuningRun(state);
+        return null;
+      }
+      // A terminal server run is also authoritative. Without this a fresh
+      // browser (no local storage), an expired stored id, or a server restart
+      // would show no best card even though the server persisted the real
+      // result. Recovery stays read-only and replays the persisted facts.
+      if (TERMINAL_TUNING_STATUSES.indexOf(state.status) >= 0) {
+        rememberTuningRun(state.run_id);
+        _restoreTuningRun(state);
+        return null;
+      }
+      if (stored) rememberTuningRun(null);
+      return null;
+    });
+};
+
+// ── LLM tuning: confirm this run's model/size/batch + training ratio ──
+var _llmConditionsToken = 0;
+var _llmConditionsRun = '';
+var _llmConditionsBody = null;
+var _llmConditionsTouched = false;
+
+function _llmRatioValue() {
+  var el = document.getElementById('llmTrainRatio');
+  var value = el ? Number(el.value) : 100;
+  return (Number.isInteger(value) && value >= 10 && value <= 100) ? value : null;
+}
+
+function _llmConditionValues() {
+  var imgszEl = document.getElementById('llmImgsz');
+  var batchEl = document.getElementById('llmBatch');
+  var modelEl = document.getElementById('llmModelSelect');
+  var imgsz = imgszEl ? Number(imgszEl.value) : NaN;
+  var batch = batchEl ? Number(batchEl.value) : NaN;
+  return {
+    imgsz: (Number.isInteger(imgsz) && imgsz >= 32 && imgsz <= 2048 &&
+            imgsz % 32 === 0) ? imgsz : null,
+    batch: (Number.isInteger(batch) && batch >= 1 && batch <= 256) ? batch : null,
+    model_id: modelEl ? String(modelEl.value || '') : ''
+  };
+}
+
+function _llmSelectedModelLabel() {
+  var sel = document.getElementById('llmModelSelect');
+  if (!sel || sel.selectedIndex < 0 || !sel.options[sel.selectedIndex]) return '—';
+  var text = String(sel.options[sel.selectedIndex].textContent || '');
+  return text.split(' · ')[0] || '—';
+}
+
+function _selectHasOption(select, value) {
+  for (var i = 0; i < select.options.length; i++) {
+    if (select.options[i].value === value) return true;
+  }
+  return false;
+}
+
+function _renderLlmModelOptions(models, inheritedName) {
+  var sel = document.getElementById('llmModelSelect');
+  if (!sel) return;
+  var current = String(sel.value || '');
+  while (sel.options.length) sel.removeChild(sel.options[0]);
+  var placeholder = document.createElement('option');
+  placeholder.value = '';
+  placeholder.textContent = '{{ _("Inherit reference run weight") }}';
+  sel.appendChild(placeholder);
+  var matchId = '';
+  models = models || [];
+  for (var i = 0; i < models.length; i++) {
+    var row = models[i] || {};
+    if (!row.model_id || row.available === false) continue;
+    var opt = document.createElement('option');
+    opt.value = String(row.model_id);
+    opt.textContent = String(row.name || row.model_id) + ' · ' +
+      String(row.model_id).slice(-8);
+    sel.appendChild(opt);
+    if (!matchId && inheritedName && String(row.name) === inheritedName) {
+      matchId = String(row.model_id);
+    }
+  }
+  // A user's still-valid manual choice wins; otherwise default to the exact
+  // reference weight when the controlled library carries it.
+  if (current && _selectHasOption(sel, current)) sel.value = current;
+  else if (matchId) sel.value = matchId;
+  else sel.value = '';
+}
+
+function _renderLlmConditionSummary() {
+  var text = document.getElementById('llmInheritedText');
+  if (!text) return;
+  var body = _llmConditionsBody;
+  if (!body || !body.inherited) {
+    text.textContent = '{{ _("Select a reference run to preview the exact inherited conditions.") }}';
+    return;
+  }
+  var inh = body.inherited || {};
+  var vals = _llmConditionValues();
+  var lines = ['{{ _("Reference run (original)") }}: model=' +
+    (inh.model || '—') + ' · epochs=' + (inh.epochs == null ? '—' : inh.epochs) +
+    ' · imgsz=' + (inh.imgsz == null ? '—' : inh.imgsz) +
+    ' · batch=' + (inh.batch == null ? '—' : inh.batch)];
+  var modelLabel = vals.model_id ? _llmSelectedModelLabel()
+    : '{{ _("Inherit reference run weight") }}';
+  lines.push({{ _("This run's training conditions")|tojson }} + ': model=' + modelLabel +
+    ' · imgsz=' + (vals.imgsz == null ? '—' : vals.imgsz) +
+    ' · batch=' + (vals.batch == null ? '—' : vals.batch));
+  var diffs = [];
+  if (vals.model_id && inh.model && modelLabel !== inh.model) {
+    diffs.push('model {{ _("inherited") }} ' + inh.model + ' / {{ _("this run") }} ' + modelLabel);
+  }
+  if (vals.imgsz != null && inh.imgsz != null && vals.imgsz !== inh.imgsz) {
+    diffs.push('imgsz {{ _("inherited") }} ' + inh.imgsz + ' / {{ _("this run") }} ' + vals.imgsz);
+  }
+  if (vals.batch != null && inh.batch != null && vals.batch !== inh.batch) {
+    diffs.push('batch {{ _("inherited") }} ' + inh.batch + ' / {{ _("this run") }} ' + vals.batch);
+  }
+  if (diffs.length) {
+    lines.push('{{ _("Differs from the reference run") }}: ' + diffs.join('；'));
+  }
+  var ratio = _llmRatioValue();
+  if (ratio == null) {
+    lines.push('{{ _("Training Data Ratio (%)") }}: {{ _("must be an integer 10..100") }}');
+  } else if (ratio < 100) {
+    lines.push('{{ _("Training Data Ratio (%)") }}: ' + ratio +
+      '% — {{ _("Tuning on a subset; training conditions differ from a full-train reference, so score differences cannot be attributed to parameters alone.") }}');
+  } else {
+    lines.push('{{ _("Training Data Ratio (%)") }}: 100% — {{ _("full train split") }}');
+  }
+  text.textContent = lines.join('\n');
+  text.style.whiteSpace = 'pre-wrap';
+}
+
+function loadLlmReferenceConditions(resetDefaults) {
+  var select = document.getElementById('llmReferenceRun');
+  var text = document.getElementById('llmInheritedText');
+  if (!select || !text) return;
+  var runName = String(select.value || select.getAttribute('data-auto-run') || '').trim();
+  var token = ++_llmConditionsToken;
+  _llmConditionsRun = runName;
+  if (!runName) {
+    _llmConditionsBody = null;
+    text.textContent = '{{ _("Select a reference run to preview the exact inherited conditions.") }}';
+    return;
+  }
+  text.textContent = '{{ _("Loading...") }}';
+  fetch('/api/training/reference-conditions?run_name=' + encodeURIComponent(runName))
+    .then(function (resp) {
+      return resp.json().then(function (body) { return { ok: resp.ok, body: body }; });
+    })
+    .then(function (res) {
+      // A late response for a superseded reference must never touch this form.
+      if (token !== _llmConditionsToken || runName !== _llmConditionsRun) return;
+      if (!res.ok || !res.body || !res.body.inherited) {
+        _llmConditionsBody = null;
+        text.textContent = '{{ _("Failed") }}: ' +
+          ((res.body && res.body.error_code) || 'REFERENCE_RUN_INVALID') +
+          '。{{ _("Select a reference run to preview the exact inherited conditions.") }}';
+        return;
+      }
+      _llmConditionsBody = res.body;
+      var inh = res.body.inherited || {};
+      var defaults = res.body.product_default || {};
+      _renderLlmModelOptions(res.body.models, inh.model);
+      var imgszEl = document.getElementById('llmImgsz');
+      var batchEl = document.getElementById('llmBatch');
+      if (resetDefaults || !_llmConditionsTouched || !imgszEl || !imgszEl.value) {
+        if (imgszEl) imgszEl.value = String(inh.imgsz == null
+          ? (defaults.imgsz == null ? '' : defaults.imgsz) : inh.imgsz);
+      }
+      if (resetDefaults || !_llmConditionsTouched || !batchEl || !batchEl.value) {
+        if (batchEl) batchEl.value = String(inh.batch == null
+          ? (defaults.batch == null ? '' : defaults.batch) : inh.batch);
+      }
+      _renderLlmConditionSummary();
+    })
+    .catch(function () {
+      if (token !== _llmConditionsToken || runName !== _llmConditionsRun) return;
+      _llmConditionsBody = null;
+      text.textContent = '{{ _("Failed") }}: ' +
+        '{{ _("Select a reference run to preview the exact inherited conditions.") }}';
+    });
+}
+
+function _llmConditionsEdited() {
+  _llmConditionsTouched = true;
+  var confirmEl = document.getElementById('llmConditionConfirm');
+  if (confirmEl) confirmEl.checked = false;
+  _renderLlmConditionSummary();
+}
+
+(function () {
+  var ref = document.getElementById('llmReferenceRun');
+  if (ref) {
+    ref.addEventListener('change', function () {
+      var confirmEl = document.getElementById('llmConditionConfirm');
+      if (confirmEl) confirmEl.checked = false;
+      _llmConditionsTouched = false;
+      loadLlmReferenceConditions(true);
+    });
+  }
+  var ratio = document.getElementById('llmTrainRatio');
+  if (ratio) {
+    ratio.addEventListener('input', function () {
+      if (_llmConditionsBody) _renderLlmConditionSummary();
+      else loadLlmReferenceConditions(false);
+    });
+  }
+  ['llmModelSelect', 'llmImgsz', 'llmBatch'].forEach(function (id) {
+    var el = document.getElementById(id);
+    if (el) {
+      el.addEventListener('change', _llmConditionsEdited);
+      el.addEventListener('input', _llmConditionsEdited);
+    }
+  });
+  var mode = document.getElementById('tuningModeSelect');
+  if (mode) {
+    mode.addEventListener('change', function () {
+      if (mode.value !== 'hpo') loadLlmReferenceConditions(false);
+    });
+  }
+  loadLlmReferenceConditions(true);
+})();
+
 (function() {
   var tuningForm = document.getElementById('tuningForm');
   if (!tuningForm) return;
 
   var tuningProgress = document.getElementById('tuningProgress');
   var tuningStatus = document.getElementById('tuningStatus');
-  var tuningLog = document.getElementById('tuningLog');
   var startBtn = document.getElementById('startTuningBtn');
   var stopBtn = document.getElementById('stopTuningBtn');
-  var tuningRenderer = makeLogRenderer(
-    tuningLog,
-    document.getElementById('tuningFullLog'),
-    MAX_DEFAULT_LOG_LINES,
-    MAX_FULL_LOG_LINES
-  );
 
   tuningForm.addEventListener('submit', async function(e) {
     e.preventDefault();
@@ -4596,6 +6531,47 @@ function makeSseConsumer() {
       return;
     }
 
+    var llmMode = formData.get('mode');
+    // Read the LLM-specific input by id: the HPO draft also has a
+    // ``train_ratio_percent`` input, and FormData would return whichever comes
+    // first (HPO's 50%), silently contaminating the LLM default of 100.
+    var llmRatioEl = document.getElementById('llmTrainRatio');
+    var ratioValue = Number(llmRatioEl ? llmRatioEl.value : 100);
+    if (!Number.isInteger(ratioValue) || ratioValue < 10 || ratioValue > 100) {
+      tuningProgress.classList.remove('hidden');
+      tuningStatus.textContent = '[ERROR] {{ _("Training data ratio must be an integer 10..100") }}';
+      return;
+    }
+    // This run's model/image size/batch are confirmed here and validated again
+    // on the server; the reference run keeps its own original conditions.
+    var llmConditionValues = _llmConditionValues();
+    var llmImgszEl = document.getElementById('llmImgsz');
+    var llmBatchEl = document.getElementById('llmBatch');
+    var imgszRaw = llmImgszEl ? String(llmImgszEl.value || '').trim() : '';
+    var batchRaw = llmBatchEl ? String(llmBatchEl.value || '').trim() : '';
+    // A real training run must be explicitly confirmed against this run's
+    // conditions; dry-run is a plan and does not train.
+    if (llmMode !== 'dry_run') {
+      var llmConfirmEl = document.getElementById('llmConditionConfirm');
+      if (!llmConfirmEl || !llmConfirmEl.checked) {
+        tuningProgress.classList.remove('hidden');
+        tuningStatus.textContent = '[ERROR] {{ _("Please confirm the training conditions before starting.") }}';
+        return;
+      }
+    }
+    // Empty means "inherit the reference run value" (server-side); a non-empty
+    // invalid value is a real user error and is never silently dropped.
+    if (imgszRaw !== '' && llmConditionValues.imgsz == null) {
+      tuningProgress.classList.remove('hidden');
+      tuningStatus.textContent = '[ERROR] {{ _("Image size must be a multiple of 32 between 32 and 2048") }}';
+      return;
+    }
+    if (batchRaw !== '' && llmConditionValues.batch == null) {
+      tuningProgress.classList.remove('hidden');
+      tuningStatus.textContent = '[ERROR] {{ _("Batch must be an integer 1..256") }}';
+      return;
+    }
+
     startBtn.style.display = 'none';
     stopBtn.style.display = 'inline-flex';
     tuningProgress.classList.remove('hidden');
@@ -4603,103 +6579,20 @@ function makeSseConsumer() {
     tuningRenderer.pushDefault('--- {{ _("Starting tuning...") }} ---', 'dim');
     tuningStatus.textContent = '{{ _("Connecting...") }}';
 
-    var pipelineSteps = {};  // track completed steps per iteration
-
-    function appendLog(msg, level) {
-      tuningRenderer.pushDefault(msg, levelClass(level));
+    // The previous run (if any) is only replaced once the server has accepted
+    // this one: a rejected start must not disconnect a stream that still owns
+    // the progress card. `generation` makes any superseded callback inert.
+    var previousStream = tuningAbortController;
+    var requestController = new AbortController();
+    tuningAbortController = requestController;
+    var generation = -1;
+    var ctx = { generation: -1, runId: null, renderer: tuningRenderer,
+                planNotExecutable: false, terminalSeen: false,
+                noteEl: document.getElementById('tuningRecoveryNote') };
+    if (ctx.noteEl) {
+      ctx.noteEl.textContent = '';
+      ctx.noteEl.classList.add('hidden');
     }
-
-    function handleTuningSse(data) {
-      if (data.event === 'training_log') {
-        if (data.message != null) tuningRenderer.pushDefault(data.message, cssClassFor(data));
-        if (data.detail != null) tuningRenderer.pushFull(data.detail, cssClassFor(data));
-        return true;
-      }
-      if (data.event === 'log_persistence_error') {
-        tuningRenderer.pushDefault(data.message, 'warn');
-        return true;
-      }
-      return false;
-    }
-
-    function updatePipeline(step, iteration) {
-      var steps = ['perception', 'decision', 'guardrails', 'execute', 'probe'];
-      var pipeline = document.getElementById('pipelineIndicator');
-      if (!pipeline) return;
-      var stepEls = pipeline.querySelectorAll('.pipeline-step');
-
-      // Step "complete" marks all steps as done (green)
-      if (step === 'complete') {
-        for (var i = 0; i < stepEls.length; i++) {
-          stepEls[i].className = 'pipeline-step done';
-        }
-        // Update probe-result panel on page 3 to green
-        var probeResult = document.getElementById('probeResult');
-        if (probeResult) {
-          probeResult.classList.add('passed');
-          probeResult.style.display = 'flex';
-        }
-        return;
-      }
-
-      var stepIdx = steps.indexOf(step);
-      if (stepIdx < 0) return;
-      // Mark all previous steps as done, current as active, later as pending
-      for (var i = 0; i < stepEls.length; i++) {
-        var el = stepEls[i];
-        var s = el.getAttribute('data-step');
-        var si = steps.indexOf(s);
-        if (si < stepIdx) {
-          el.className = 'pipeline-step done';
-        } else if (si === stepIdx) {
-          el.className = 'pipeline-step active';
-        } else {
-          el.className = 'pipeline-step';
-        }
-      }
-    }
-
-    function showParamChanges(params) {
-      var container = document.getElementById('paramChanges');
-      var content = document.getElementById('paramChangesContent');
-      if (!container || !content) return;
-      if (!params || Object.keys(params).length === 0) {
-        container.classList.add('hidden');
-        return;
-      }
-      container.classList.remove('hidden');
-
-      // Handle keep_params flag — show yellow info card
-      if (params['_keep_params']) {
-        var reason = params['reason'] || 'AI 判断无需调整超参数，使用原有参数继续训练';
-        content.innerHTML = '<div style="padding:8px 12px; background:var(--warning-bg); border:1px solid var(--accent-border); border-radius:6px; font-size:13px; color:#92400E;">⚠️ ' + reason + '</div>';
-        container.style.background = 'transparent';
-        container.style.border = 'none';
-        return;
-      }
-      container.style.background = '#FFFBEB';
-      container.style.border = '1px solid #FDE68A';
-
-      var html = '<table>';
-      // Separate regular params from _overrides
-      var overrides = params['_overrides'] || null;
-      for (var k in params) {
-        if (k === 'diagnosis' || k === 'action' || k === '_overrides') continue;
-        html += '<tr><td class="param-name">' + k + '</td><td class="param-arrow">=</td><td class="param-new">' + params[k] + '</td></tr>';
-      }
-      html += '</table>';
-      if (overrides) {
-        html += '<div style="margin-top:6px; font-weight:600; font-size:11px; color:var(--text-secondary);">训练配置变更:</div>';
-        html += '<table>';
-        for (var ok in overrides) {
-          html += '<tr><td class="param-name">' + ok + '</td><td class="param-arrow">=</td><td class="param-new">' + overrides[ok] + '</td></tr>';
-        }
-        html += '</table>';
-      }
-      content.innerHTML = html;
-    }
-
-    tuningAbortController = new AbortController();
     // 新调优开始：作废仍在途的旧订阅（旧事件不得污染本次运行的监控）
     _detachActiveRun();
     try {
@@ -4709,194 +6602,114 @@ function makeSseConsumer() {
         body: JSON.stringify({
           reference_run: formData.get('reference_run') || null,
           max_retries: parseInt(formData.get('max_retries')),
+          train_ratio_percent: ratioValue,
+          // Confirmed for this run; the server re-validates and freezes them.
+          model_id: llmConditionValues.model_id || null,
+          imgsz: llmConditionValues.imgsz,
+          batch: llmConditionValues.batch,
           mode: formData.get('mode'),
           probe_mode: document.getElementById('probeMode').checked,
           auto_analyze: document.getElementById('autoAnalyze').checked,
           auto_loop: document.getElementById('autoLoop').checked,
           eval_mode: document.querySelector('input[name="eval_mode"]:checked')?.value || 'comprehensive',
         }),
-        signal: tuningAbortController.signal,
+        signal: requestController.signal,
       });
 
       if (!response.ok) {
         // A resolution/validation failure is a stable JSON error before any
-        // controller exists; never fake a running state.
+        // controller exists; never fake a running state and never disconnect a
+        // stream that still belongs to the previous run.
+        var previousStillRunning = !!previousStream && _tuningStreamAlive;
+        tuningAbortController = previousStream || null;
         var errBody = {};
         try { errBody = await response.json(); } catch (e) { errBody = {}; }
         var errMsg = errBody.error || errBody.error_code || '{{ _("启动失败") }}';
-        appendLog('[' + (errBody.error_code || 'ERROR') + '] ' + errMsg, 'error');
+        tuningRenderer.pushDefault('[' + (errBody.error_code || 'ERROR') + '] ' + errMsg, 'error');
         tuningStatus.textContent = '[{{ _("失败") }}] ' + errMsg;
-        if (stopBtn) stopBtn.style.display = 'none';
-        startBtn.style.display = 'inline-flex';
+        if (previousStillRunning) {
+          // The rejected request did not take ownership: the previous task's
+          // stop entry and monitoring stay exactly where they were.
+          if (stopBtn) { stopBtn.disabled = false; stopBtn.style.display = 'inline-flex'; }
+          startBtn.style.display = 'none';
+        } else {
+          if (stopBtn) stopBtn.style.display = 'none';
+          startBtn.style.display = 'inline-flex';
+        }
         refreshRunState();
         return;
       }
 
-      var _planNotExecutable = false;
-
-      function showReferenceDatasetInfo(data) {
-        var info = document.getElementById('referenceDatasetInfo');
-        var err = document.getElementById('referenceDatasetError');
-        if (!info || !err) return;
-        info.classList.add('hidden');
-        err.classList.add('hidden');
-        if (data.executable && data.reference_dataset) {
-          var rd = data.reference_dataset;
-          var resLabel = (rd.resolution_source === 'sqlite') ? '{{ _("SQLite") }}' : '{{ _("参考运行快照") }}';
-          document.getElementById('refDsRun').textContent = rd.reference_run || '—';
-          document.getElementById('refDsName').textContent = rd.dataset_display_name || rd.snapshot_short_id || '—';
-          document.getElementById('refDsSnapshot').textContent = rd.snapshot_short_id || '—';
-          document.getElementById('refDsSource').textContent = resLabel;
-          info.classList.remove('hidden');
-        } else if (!data.executable) {
-          _planNotExecutable = true;
-          document.getElementById('referenceDatasetErrorText').textContent =
-            (data.error_code ? '[' + data.error_code + '] ' : '') + (data.error || '{{ _("计划不可执行") }}');
-          err.classList.remove('hidden');
-        }
+      // The server accepted this run: it now owns the results area. Any
+      // previous best-result card, report target or analysis card is hidden
+      // before this task's events arrive. A rejected start keeps the old
+      // context untouched (handled above).
+      _tuningSceneToken += 1;
+      _activeLlmRunId = null;
+      _tuningReattachBudget = 1;
+      _resetTuningResultOwnership();
+      _setTuningStatusRefreshVisible(false);
+      if (previousStream && previousStream !== requestController) {
+        try { previousStream.abort(); } catch (e) { /* already closed */ }
       }
-
+      generation = ++_tuningStreamGeneration;
+      ctx.generation = generation;
+      tuningAbortController = requestController;
+      _tuningStreamAlive = true;
+      _tuningStreamRunId = null;
       var reader = response.body.getReader();
-      var consumer = makeSseConsumer();
-
-      while (true) {
-        var r = await reader.read();
-        if (r.done) break;
-        consumer(r.value, function(data) {
-          if (!_sseInCurrentRun(data)) return;  // ignore stale / duplicate events
-          if (data.event === 'reference_dataset') {
-            appendLog(data.message, data.executable ? 'info' : 'warning');
-            showReferenceDatasetInfo(data);
-            return;
-          }
-          if (data.event === 'replay_truncated') {
-            // Transport warning only: never a terminal status for tuning.
-            appendLog(data.message || '部分历史日志不可重放，当前运行仍在继续', 'warning');
-            return;
-          }
-          if (handleTuningSse(data)) return;  // training-log lines handled by renderer
-          appendLog(data.message, data.level || 'info');
-          // Update pipeline visualization
-          if (data.step) {
-            updatePipeline(data.step, data.iteration);
-            if (data.step === 'iteration_start') {
-              document.getElementById('paramChanges').classList.add('hidden');
-            }
-          }
-          if (data.params) {
-            showParamChanges(data.params);
-          }
-            if (data.status === 'cancelled') {
-              tuningStatus.textContent = '[{{ _("已取消") }}] {{ _("Training stopped") }}';
-              if (stopBtn) stopBtn.style.display = 'none';
-              refreshRunState();
-            } else if (data.status === 'error' || data.status === 'failed') {
-              tuningStatus.textContent = '[{{ _("失败") }}] ' + data.message;
-              if (stopBtn) stopBtn.style.display = 'none';
-              refreshRunState();
-            } else if (data.status === 'done' || data.status === 'completed') {
-              tuningStatus.textContent = '[{{ _("完成") }}] {{ _("Tuning complete") }}';
-              if (stopBtn) stopBtn.style.display = 'none';
-              refreshRunState();
-              // Render best result card
-              var result = data.result || {};
-              if (result.best_iteration != null) {
-                var bestDiv = document.getElementById('bestResult');
-                var bestContent = document.getElementById('bestResultContent');
-                var bestTitle = document.getElementById('bestResultTitle');
-                var metrics = result.best_metrics || {};
-                var evalLabel = result.eval_mode === 'quick' ? '{{ _("综合评分（快速）") }}' : '{{ _("综合评分（全面）") }}';
-                // 后端契约：kept_reference_baseline === true 表示没有任何调优轮次
-                // 严格超过会话开始时的原参考训练，总体最佳仍是原参考运行。
-                // 此时不得把 best_train_name 当成总体最佳展示或绑定；它只能作为
-                // “本次调优轮次中最佳”的次级信息出现。
-                var refInfo = result.reference_baseline || {};
-                var keptBaseline = result.kept_reference_baseline === true;
-                var overallName = keptBaseline
-                  ? (refInfo.run_name || result.baseline_run || '')
-                  : (result.best_train_name || '');
-                // 运行名是后端返回的动态文本：校验只拒绝路径分隔符、冒号、方括号和
-                // 空字符，`<>` 与引号都可能出现。正文只插入转义后的文本；按钮目标
-                // （data-train-name）继续用原始值，绝不把转义后的实体写回目标。
-                var overallNameHtml = _escapeHtml(overallName);
-                var bestTrainNameHtml = _escapeHtml(result.best_train_name || '');
-                var cs = null;
-                if (keptBaseline) {
-                  // 原参考分数优先；缺失时为 null → 显示 '-'，绝不伪造 0
-                  cs = (refInfo.score != null) ? refInfo.score : result.baseline_score;
-                } else if (result.eval_mode === 'quick') {
-                  cs = (metrics.mAP50 || 0) * 0.6 + (metrics.mAP50_95 || 0) * 0.4;
-                } else {
-                  cs = (metrics.mAP50 || 0) * 0.35 + (metrics.mAP50_95 || 0) * 0.25 + (metrics.precision || 0) * 0.20 + (metrics.recall || 0) * 0.20;
-                }
-                if (bestTitle) {
-                  bestTitle.textContent = keptBaseline
-                    ? '⭐ {{ _("Overall best: original reference run") }}'
-                    : '⭐ {{ _("Best Iteration") }}';
-                }
-                bestContent.innerHTML =
-                  '<div style="margin-bottom:6px;">' +
-                    (keptBaseline
-                      ? '<span style="font-weight:600;">{{ _("Overall best: original reference run") }}</span>' +
-                        '<span style="margin-left:8px;">' + overallNameHtml + '</span>'
-                      : '<span style="font-weight:600;">{{ _("Iteration") }} #' + result.best_iteration + '</span>' +
-                        '<span class="text-muted" style="margin-left:8px;">(' + bestTrainNameHtml + ')</span>') +
-                  '</div>' +
-                  '<div style="margin-bottom:6px;">' +
-                    '<span style="font-weight:600;">' + evalLabel + ':</span> ' + (cs != null ? Number(cs).toFixed(4) : '-') +
-                  '</div>' +
-                  (keptBaseline
-                    ? '<div style="font-size:12px; margin-bottom:4px;" class="text-muted">' +
-                        '{{ _("Best tuning round") }}: {{ _("Iteration") }} #' + result.best_iteration +
-                        ' (' + bestTrainNameHtml + ')' +
-                      '</div>'
-                    : '') +
-                  '<div style="display:grid; grid-template-columns:1fr 1fr; gap:4px 16px; margin-bottom:8px; font-size:13px;">' +
-                    '<div><span class="text-muted">mAP50:</span> <strong>' + (metrics.mAP50 != null ? metrics.mAP50.toFixed(4) : '-') + '</strong></div>' +
-                    '<div><span class="text-muted">mAP50-95:</span> <strong>' + (metrics.mAP50_95 != null ? metrics.mAP50_95.toFixed(4) : '-') + '</strong></div>' +
-                    '<div><span class="text-muted">Precision:</span> <strong>' + (metrics.precision != null ? metrics.precision.toFixed(4) : '-') + '</strong></div>' +
-                    '<div><span class="text-muted">Recall:</span> <strong>' + (metrics.recall != null ? metrics.recall.toFixed(4) : '-') + '</strong></div>' +
-                  '</div>' +
-                  '<div style="font-size:13px; margin-bottom:8px;">' +
-                    '<span class="text-muted">{{ _("Final summary TXT") }}:</span> ' + (result.final_summary_status === 'generated' ? '{{ _("TXT saved") }}' : (result.final_summary_status === 'failed' ? '{{ _("TXT save failed") }}' : '{{ _("Not generated") }}')) +
-                    '<span style="margin-left:14px;" class="text-muted">{{ _("AI closing summary") }}:</span> ' + (result.llm_summary_status === 'ok' ? '{{ _("AI summary available") }}' : (result.llm_summary_status === 'failed' ? '{{ _("AI summary unavailable") }}' : '{{ _("Not generated") }}')) +
-                  '</div>' +
-                  '<button class="btn btn-outline btn-sm" data-train-name="' + encodeURIComponent(overallName) + '" onclick="loadBestReport(decodeURIComponent(this.dataset.trainName))">{{ _("View full analysis") }}</button>';
-                var saveBtn = document.getElementById('saveReportBtn');
-                if (saveBtn) saveBtn.setAttribute('data-train-name', overallName);
-                bestDiv.classList.remove('hidden');
-              }
-            } else if (data.status === 'running') {
-              // A plan whose reference dataset failed to resolve is never shown
-              // as a live running job.
-              if (_planNotExecutable) {
-                tuningStatus.textContent = '[{{ _("计划不可执行") }}] ' + data.message;
-              } else {
-                tuningStatus.textContent = '[{{ _("运行中") }}] ' + data.message;
-              }
-            }
-        });
-      }
+      await consumeTuningStream(reader, ctx);
     } catch (err) {
+      if (generation === -1) {
+        // The start POST itself failed before any stream was accepted. Keep the
+        // previous task's control entries when it is still running.
+        var hadPrevious = !!previousStream && _tuningStreamAlive;
+        tuningAbortController = previousStream || null;
+        tuningRenderer.pushDefault('{{ _("Connection error") }}: ' + err.message, 'error');
+        tuningStatus.textContent = '[{{ _("失败") }}] ' + err.message;
+        if (hadPrevious) {
+          stopBtn.disabled = false;
+          stopBtn.style.display = 'inline-flex';
+          startBtn.style.display = 'none';
+        } else {
+          stopBtn.style.display = 'none';
+          startBtn.style.display = 'inline-flex';
+        }
+        refreshRunState();
+        return;
+      }
+      if (generation !== _tuningStreamGeneration) {
+        // A newer subscription owns the card; this aborted stream is inert.
+        return;
+      }
+      // A transport error is not a task terminal. The server state below (or
+      // the one-shot query in the finally block) decides what to show.
       if (err.name === 'AbortError') {
-        appendLog('{{ _("Training stopped by user") }}', 'warn');
-        tuningStatus.textContent = '[{{ _("已取消") }}] {{ _("Training stopped — ") }}';
-        var _refreshBtn = document.createElement('button');
-        _refreshBtn.className = 'btn btn-outline btn-sm';
-        _refreshBtn.style.marginLeft = '8px';
-        _refreshBtn.textContent = '{{ _("Refresh") }}';
-        _refreshBtn.onclick = function() { location.reload(); };
-        tuningStatus.appendChild(_refreshBtn);
-        refreshRunState();
+        tuningRenderer.pushDefault('{{ _("连接中断") }}', 'warn');
       } else {
-        appendLog('{{ _("Connection error") }}: ' + err.message, 'error');
-        refreshRunState();
+        tuningRenderer.pushDefault('{{ _("Connection error") }}: ' + err.message, 'error');
       }
     } finally {
-      tuningRenderer.flushAll();
-      startBtn.style.display = 'inline-flex';
-      stopBtn.style.display = 'none';
-      tuningAbortController = null;
+      if (generation !== -1 && generation === _tuningStreamGeneration) {
+        _tuningStreamAlive = false;
+        _tuningStreamRunId = null;
+        tuningRenderer.flushAll();
+        tuningAbortController = null;
+        if (ctx.terminalSeen) {
+          // A real terminal event already decided the buttons.
+          startBtn.style.display = 'inline-flex';
+          stopBtn.style.display = 'none';
+          _setTuningStatusRefreshVisible(false);
+        } else {
+          // EOF/error without a terminal: never open a new start or hide the
+          // only stop entry. Query the server once; reconnect only if running.
+          startBtn.style.display = 'none';
+          stopBtn.disabled = false;
+          stopBtn.style.display = 'inline-flex';
+          _setTuningStatusRefreshVisible(true);
+          _queryAfterStreamLoss(generation, ctx);
+        }
+      }
       // Do NOT reload — keep the tuning log visible for the user (issue #1/#2)
     }
   });
@@ -5003,6 +6816,12 @@ function renderRecentTrainingItem(item) {
 }
 
 // ── Training folder analyze ──
+// 指标单元格：只有真正的缺值才显示“—”，合法零值（0 / 0.0）必须显示为 0，
+// 不能用 `|| '-'` 把 0 当成缺失。
+function _metricCell(value) {
+  if (value === null || value === undefined || value === '') return '—';
+  return String(value);
+}
 function analyzeTrainingFolder() {
   var input = document.getElementById('trainingPathInput');
   var statusEl = document.getElementById('trainingUploadStatus');
@@ -5038,9 +6857,9 @@ function analyzeTrainingFolder() {
           html += '<tr><td>{{ _("Epochs") }}</td><td>' + s.epochs + ' (<span style="color:var(--success);">' + (s.best_epoch || '—') + ' {{ _("best epoch") }}</span>)</td></tr>';
         }
         html +=
-          '<tr><td>{{ _("Best mAP50") }}</td><td>' + (s.best_mAP50 || '-') + '</td></tr>' +
-          '<tr><td>{{ _("Avg mAP50") }}</td><td>' + (s.avg_mAP50 || '-') + '</td></tr>' +
-          '<tr><td>{{ _("Runs with Issues") }}</td><td>' + (s.runs_with_issues || '0') + '</td></tr>' +
+          '<tr><td>{{ _("Best mAP50") }}</td><td>' + _metricCell(s.best_mAP50) + '</td></tr>' +
+          '<tr><td>{{ _("Avg mAP50") }}</td><td>' + _metricCell(s.avg_mAP50) + '</td></tr>' +
+          '<tr><td>{{ _("Runs with Issues") }}</td><td>' + _metricCell(s.runs_with_issues) + '</td></tr>' +
           '</table>';
         if (s.common_issues && s.common_issues.length > 0) {
           html += '<div style="margin-top:6px; display:flex; gap:4px; flex-wrap:wrap;">';
@@ -5051,9 +6870,19 @@ function analyzeTrainingFolder() {
         }
         contentEl.innerHTML = html;
         resultEl.style.display = 'block';
-        statusEl.textContent = '{{ _("Analysis complete!") }}';
+        // 同一次运行的指标、AI 诊断、建议与视觉分析一起就地更新；不整页
+        // reload。缺失/失败的状态由 renderTrainingAnalysisCard 明确显示，
+        // 绝不用“指标已更新”冒充“AI 分析成功”。
+        renderTrainingAnalysisCard(resp.analysis || null);
+        var aiNote = resp.analysis
+          ? ' · {{ _("AI diagnosis") }}: ' +
+            _aiStatusLabel(resp.analysis.llm && resp.analysis.llm.status)
+          : ' · {{ _("AI diagnosis") }}: ' + _aiStatusLabel('not_run');
+        statusEl.textContent = '{{ _("Analysis complete!") }}' + aiNote;
         statusEl.style.color = 'var(--success)';
-        setTimeout(function(){ location.reload(); }, 1500);
+        // 训练结果分析保留在本页显示：结果已就地渲染，整页 reload 会把它
+        // 清掉并跳回进入时的 URL，不是用户要的结果。参考结果已由服务端写入
+        // 只读指针，刷新后仍可恢复，且不会重新调用任何模型。
       } else {
         statusEl.textContent = '{{ _("Error") }}: ' + (resp.error || '');
         if (resp.error_code) statusEl.textContent += ' (' + resp.error_code + ')';
@@ -5072,8 +6901,20 @@ function analyzeTrainingFolder() {
 function showTrainModal() {
   var modal = document.getElementById('trainModal');
   if (modal) modal.style.display = 'flex';
-  // 打开时从受控权重库刷新可选初始权重（服务器重启后必须先重新取列表）
-  if (window.refreshModelLibrary) window.refreshModelLibrary();
+  // 打开时从受控权重库刷新可选初始权重（服务器重启后必须先重新取列表）。
+  // 列表到达后再按服务端权威配置绑定默认 model_id；用户已选权重不被覆盖。
+  if (window.refreshModelLibrary) {
+    var loaded = window.refreshModelLibrary();
+    if (window.hpoBindTrainingDefaultModel) {
+      if (loaded && loaded.then) {
+        loaded.then(function () {
+          if (window.hpoBindTrainingDefaultModel) window.hpoBindTrainingDefaultModel();
+        });
+      } else {
+        window.hpoBindTrainingDefaultModel();
+      }
+    }
+  }
 }
 function hideTrainModal() {
   var modal = document.getElementById('trainModal');
@@ -5086,15 +6927,62 @@ document.addEventListener('click', function(e) {
 var trainingAbortController = null;
 
 function stopFirstTraining() {
-  if (trainingAbortController) {
-    trainingAbortController.abort();
-    trainingAbortController = null;
-  }
-  fetch('/api/training/stop', { method: 'POST' }).catch(function(){});
-  fetch('/tuning/stop', { method: 'POST' }).catch(function(){});
-  // Hide the button after clicking
   var btn = document.getElementById('stopTrainingBtn');
-  if (btn) btn.style.display = 'none';
+  // 只停止**当前这条**运行：携带它的完整 runtime 身份，服务端会拒绝对不上
+  // 当前 manual 运行的迟到请求。没有可用身份时才回退到旧的宽松停止。
+  var target = _activeRunId;
+  var isRuntime = typeof target === 'string' &&
+    /^(?:manual|tuning):[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(target);
+  var manualTarget = (isRuntime && target.indexOf('manual:') === 0) ? target : null;
+  if (!manualTarget) {
+    // 普通训练/同条件验证之外的旧路径（如调优或身份未就绪）：保持原宽松行为。
+    if (trainingAbortController) {
+      trainingAbortController.abort();
+      trainingAbortController = null;
+    }
+    fetch('/api/training/stop', { method: 'POST' }).catch(function(){});
+    fetch('/tuning/stop', { method: 'POST' }).catch(function(){});
+    if (btn) btn.style.display = 'none';
+    return;
+  }
+  if (btn) btn.disabled = true;
+  fetch('/api/training/stop', {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ run_id: manualTarget })
+  }).then(function (resp) {
+    return resp.json().catch(function () { return {}; }).then(function (data) {
+      return { ok: resp.ok, data: data || {} };
+    });
+  }).then(function (res) {
+    if (btn) btn.disabled = false;
+    var confirmed = res.ok && (res.data.running === false ||
+      res.data.status_message === 'cancelled');
+    if (confirmed) {
+      if (btn) btn.style.display = 'none';
+      if (trainingAbortController) {
+        trainingAbortController.abort();
+        trainingAbortController = null;
+      }
+      return;
+    }
+    // 未确认停止：保留停止按钮并说明稳定原因，绝不伪装成已停止；不主动刷新，
+    // 以免把失败提示覆盖掉，用户可重试或自行刷新确认。
+    var note = document.getElementById('runStateNote');
+    if (note) {
+      note.textContent = '停止未确认：' +
+        (res.data.error_code || res.data.status_message || 'STOP_UNCONFIRMED') +
+        '，可重试或刷新确认。';
+      note.style.display = 'block';
+    }
+  }).catch(function () {
+    if (btn) btn.disabled = false;
+    var note = document.getElementById('runStateNote');
+    if (note) {
+      note.textContent = '停止请求结果未知，请刷新确认；未显示为已停止。';
+      note.style.display = 'block';
+    }
+  });
 }
 
 function startTraining() {

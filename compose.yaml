@@ -51,14 +51,14 @@ services:
       # The directories the folder pickers ("training analysis" / "intelligent
       # analysis") may browse. The configuration inside the container declares no
       # root of its own and the container has no drives, so without this the
-      # picker lists nothing at all. Both entries are directories already mounted
-      # above — the dataset share the product only reads, and ``detect`` where
-      # ``find_detect_dir()`` really writes every training run. The product
-      # accepts exactly these two and refuses every other container directory
-      # (including ``/data/secrets``, ``/opt/auto-tune/log``, the weight store
-      # and the retired ``runs`` mount), so the picker cannot walk into the
-      # container's own filesystem. No host directory is added to the mounts.
-      AUTO_TUNE_INPUT_ALLOWED_ROOTS: "/data/datasets;/opt/auto-tune/detect"
+      # picker lists nothing at all. All three are directories mounted below —
+      # the dataset share and the server-home range the product only reads, and
+      # ``detect`` where ``find_detect_dir()`` really writes every training run.
+      # The product accepts exactly these three and refuses every other container
+      # directory (including ``/data/secrets``, ``/opt/auto-tune/log``, the weight
+      # store and the retired ``runs`` mount), so the picker cannot walk into the
+      # container's own filesystem.
+      AUTO_TUNE_INPUT_ALLOWED_ROOTS: "/data/datasets;/opt/auto-tune/detect;/data/home"
     volumes:
       - "${AUTO_TUNE_DATA_DIR:-./docker-data}/config:/data/config"
       - "${AUTO_TUNE_DATA_DIR:-./docker-data}/log:/opt/auto-tune/log"
@@ -66,6 +66,10 @@ services:
       - "${AUTO_TUNE_DATA_DIR:-./docker-data}/runs:/opt/auto-tune/runs"
       - "${AUTO_TUNE_DATA_DIR:-./docker-data}/models/weights:/opt/auto-tune/models/weights"
       - "${AUTO_TUNE_DATASETS_DIR:-./docker-data/datasets}:/data/datasets"
+      # The server home range is an input and stays read-only. It is mounted at
+      # ``/data/home`` rather than ``/home`` so the image's own
+      # ``/home/studio`` runtime account is never hidden.
+      - "${AUTO_TUNE_HOME_DIR:-./docker-data/home}:/data/home:ro"
       - "secrets:/data/secrets"
     deploy:
       resources:

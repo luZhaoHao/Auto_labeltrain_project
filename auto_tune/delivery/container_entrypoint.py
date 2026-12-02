@@ -211,7 +211,7 @@ def verify_environment(*, platform_name=None, geteuid=None, account=None) -> Non
 
 
 def verify_input_roots(*, resolver=None) -> None:
-    """Refuse to start unless the browse roots are exactly the declared pair.
+    """Refuse to start unless the browse roots cover the declared set.
 
     The roots decide which directories an operator may point the product at, and
     the product itself refuses any directory that is not one of the declared
@@ -239,7 +239,7 @@ def verify_input_roots(*, resolver=None) -> None:
             "请使用交付镜像声明的默认值。",
         )
     # The accepted set is checked here as well, not only inside the resolver:
-    # the start-up refuses to hand a picker that can reach only one of the two
+    # the start-up refuses to hand a picker that can reach only part of the
     # declared directories, whichever way the value was produced.
     accepted = {Path(root).as_posix() for root in roots}
     if accepted != set(CONTAINER_INPUT_ROOTS):

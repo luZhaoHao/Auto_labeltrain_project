@@ -10,7 +10,7 @@ import os
 import datetime
 
 from .results_parser import find_all_runs, find_latest_run, load_training_run
-from .curve_analysis import analyze_loss_curves, analyze_metric_curves, detect_early_stopping
+from .curve_analysis import analyze_loss_curves, analyze_metric_curves, early_stopping_for_run
 from .issue_detector import detect_issues
 from .run_comparator import compare_runs, summarize_runs
 
@@ -107,9 +107,7 @@ def analyze_training_results(detect_dir: str, config: dict,
         metric_analysis = analyze_metric_curves(run_data["results"], analysis_config)
 
         # Early stopping analysis
-        early_stop_input = dict(run_data["results"])
-        early_stop_input["args"] = run_data.get("args", {})
-        early_stop = detect_early_stopping(early_stop_input, analysis_config)
+        early_stop = early_stopping_for_run(run_data, analysis_config)
         curve_analysis["early_stopping"] = early_stop
 
         # Issue detection

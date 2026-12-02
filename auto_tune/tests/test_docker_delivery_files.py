@@ -19,6 +19,7 @@ DOCKERIGNORE = REPO_ROOT / ".dockerignore"
 ENTRYPOINT = REPO_ROOT / "docker" / "entrypoint.sh"
 CONTAINER_ENTRYPOINT = REPO_ROOT / "auto_tune" / "delivery" / "container_entrypoint.py"
 COMPOSE = REPO_ROOT / "compose.yaml"
+DELIVERY_COMPOSE = REPO_ROOT / "compose.delivery.yaml"
 SOURCE_REQUIREMENTS = REPO_ROOT / "requirements.txt"
 SOURCE_ENVIRONMENT = REPO_ROOT / "environment.yml"
 
@@ -70,7 +71,7 @@ def test_runtime_requirements_pins_the_accepted_ultralytics_version():
 
 
 def test_runtime_requirements_keeps_torch_out_of_the_pypi_install():
-    """The Dockerfile installs the CUDA 12.1 wheels first; pip must not override."""
+    """The Dockerfile installs the CUDA 12.8 wheels first; pip must not override."""
     pinned = _pinned_packages(RUNTIME_REQUIREMENTS)
     assert "torch" not in pinned
     assert "torchvision" not in pinned
@@ -193,7 +194,7 @@ def test_dockerfile_builds_one_pinned_image_from_an_accepted_base():
 
     assert len(from_lines) == 1, "exactly one final image, no multi-stage build"
     base = from_lines[0].split()[1]
-    assert base.startswith("nvidia/cuda:12.1.1-cudnn8-runtime-ubuntu22.04")
+    assert base.startswith("nvidia/cuda:12.8.1-cudnn-runtime-ubuntu22.04")
     assert ":latest" not in base
     assert ":" in base, "the base image must be pinned to an explicit tag"
 
@@ -252,12 +253,26 @@ def test_dockerfile_never_starts_business_code_as_root():
 
 
 def test_dockerfile_installs_pinned_cuda_torch_wheels_before_the_runtime_file():
+    """B1 candidate: the CUDA 12.8 wheels are the ones that support Blackwell."""
     text = DOCKERFILE.read_text(encoding="utf-8")
 
-    assert "torch==2.5.1" in text
-    assert "torchvision==0.20.1" in text
-    assert "download.pytorch.org/whl/cu121" in text
-    assert text.index("torch==2.5.1") < text.index("-r docker/requirements-runtime.txt")
+    assert "torch==2.7.1" in text
+    assert "torchvision==0.22.1" in text
+    assert "download.pytorch.org/whl/cu128" in text
+    assert text.index("torch==2.7.1") < text.index("-r docker/requirements-runtime.txt")
+
+
+def test_the_container_start_does_not_apply_the_windows_offline_runtime_lock():
+    """The 2.5.1+cu121 constants in preflight.py are the Windows offline package
+    contract. The container start uses the shared directory/GPU preflight and
+    must not be turned into a check of those Windows wheels; the container
+    runtime is pinned by its own Dockerfile instead."""
+    from auto_tune.delivery.container_entrypoint import build_preflight_argv
+
+    argv = build_preflight_argv()
+
+    assert "--require-offline-runtime" not in argv
+    assert "--require-gpu" in argv, "the GPU requirement is not weakened either"
 
 
 def test_dockerfile_installs_the_controlled_runtime_requirements():
@@ -537,9 +552,16 @@ def test_compose_binds_the_container_to_the_container_interface():
     assert str(environment["AUTO_TUNE_PORT"]) == "8000"
 
 
-def test_compose_mounts_the_seven_controlled_directories():
+def _mount_target(spec: object) -> str:
+    text = str(spec)
+    if text.endswith((":ro", ":rw")):
+        text = text.rsplit(":", 1)[0]
+    return text.rsplit(":", 1)[-1]
+
+
+def test_compose_mounts_the_controlled_directories_and_the_read_only_home():
     volumes = _compose()["services"]["studio"]["volumes"]
-    targets = {str(volume).split(":")[-1] for volume in volumes}
+    targets = {_mount_target(volume) for volume in volumes}
 
     assert targets == {
         "/data/config",
@@ -548,6 +570,7 @@ def test_compose_mounts_the_seven_controlled_directories():
         "/opt/auto-tune/runs",
         "/opt/auto-tune/models/weights",
         "/data/datasets",
+        "/data/home",
         "/data/secrets",
     }
 
@@ -591,9 +614,10 @@ def test_only_the_credential_directory_left_the_host_bind_mounts():
     binds = [volume for volume in volumes if volume.startswith("${")]
 
     assert mounts == ["secrets:/data/secrets"]
-    assert sorted(volume.split(":")[-1] for volume in binds) == [
+    assert sorted(_mount_target(volume) for volume in binds) == [
         "/data/config",
         "/data/datasets",
+        "/data/home",
         "/opt/auto-tune/detect",
         "/opt/auto-tune/log",
         "/opt/auto-tune/models/weights",
@@ -606,7 +630,7 @@ def test_compose_points_the_container_at_the_persisted_credential_file():
 
     assert service["environment"]["AUTO_TUNE_CREDENTIALS_PATH"] == \
         "/data/secrets/credentials.json"
-    targets = {str(volume).split(":")[-1] for volume in service["volumes"]}
+    targets = {_mount_target(volume) for volume in service["volumes"]}
     assert "/data/secrets" in targets, "the file's directory is the mounted one"
 
 
@@ -700,9 +724,9 @@ def test_compose_mount_targets_match_the_shared_delivery_layout():
     # ``as_posix`` keeps the container paths comparable on any host platform.
     expected = {path.as_posix() for path in paths.persistent_dirs.values()}
     volumes = _compose()["services"]["studio"]["volumes"]
-    mounted = {str(volume).split(":")[-1] for volume in volumes}
+    mounted = {_mount_target(volume) for volume in volumes}
 
-    assert mounted == expected
+    assert mounted == expected | {"/data/home"}
     assert expected == {
         "/data/config",
         "/data/datasets",
@@ -728,9 +752,10 @@ def test_compose_keeps_everything_the_first_start_contract_needs():
     ]
     assert str(service["ports"][0]) == "127.0.0.1:${AUTO_TUNE_PORT:-8000}:8000"
     assert _require_shm_size_at_least_1gib(service["shm_size"]) >= _GIB
-    assert sorted(volume.split(":")[-1] for volume in volumes) == [
+    assert sorted(_mount_target(volume) for volume in volumes) == [
         "/data/config",
         "/data/datasets",
+        "/data/home",
         "/data/secrets",
         "/opt/auto-tune/detect",
         "/opt/auto-tune/log",
@@ -760,20 +785,24 @@ def _declared_browse_roots() -> list[str]:
 def test_compose_declares_the_input_browse_roots():
     """Without them the folder pickers list nothing at all in the container:
     the configuration ships no allowed root, and the container has no drives."""
-    assert _declared_browse_roots() == ["/data/datasets", "/opt/auto-tune/detect"]
+    assert _declared_browse_roots() == [
+        "/data/datasets", "/opt/auto-tune/detect", "/data/home"]
 
 
-def test_the_browse_roots_are_the_dataset_share_and_the_detect_directory():
+def test_the_browse_roots_are_the_dataset_share_detect_and_server_home():
     """The roots come from the shared delivery layout, not from a second
     hand-written copy of the container paths. ``detect`` is where
     ``find_detect_dir()`` really writes every training run; the retired ``runs``
     mount is deliberately *not* offered as well, which would only hide the
-    mismatch between the browser and the product."""
+    mismatch between the browser and the product. ``/data/home`` is the
+    read-only server-home range mounted beside it (never over ``/home``)."""
     from auto_tune.delivery.preflight import CONTAINER_APP_ROOT, CONTAINER_DATASETS_DIR
+    from auto_tune.delivery.runtime import CONTAINER_HOME_ROOT
 
     assert _declared_browse_roots() == [
         CONTAINER_DATASETS_DIR.as_posix(),
         (CONTAINER_APP_ROOT / "detect").as_posix(),
+        CONTAINER_HOME_ROOT,
     ]
     from auto_tune.delivery.runtime import CONTAINER_INPUT_ROOTS
 
@@ -792,7 +821,7 @@ def test_every_browse_root_is_a_mounted_directory():
     """A root that is not one of the mounts would let the picker walk into the
     container's own filesystem; widening this must require a new mount."""
     service = _compose()["services"]["studio"]
-    mounted = {str(volume).split(":")[-1] for volume in service["volumes"]}
+    mounted = {_mount_target(volume) for volume in service["volumes"]}
 
     assert _declared_browse_roots(), "the container must declare its roots"
     for root in _declared_browse_roots():
@@ -817,11 +846,11 @@ def test_the_declared_start_roots_pass_the_runtimes_own_validation(monkeypatch):
 
 
 def test_entrypoint_defaults_the_input_browse_roots_for_a_bare_container():
-    """``docker run`` without compose must offer the same two directories."""
+    """``docker run`` without compose must offer the same three directories."""
     text = ENTRYPOINT.read_text(encoding="utf-8")
 
     assert "AUTO_TUNE_INPUT_ALLOWED_ROOTS" in text
-    assert "/data/datasets;/opt/auto-tune/detect" in text
+    assert "/data/datasets;/opt/auto-tune/detect;/data/home" in text
 
 
 def test_the_shipped_defaults_are_exactly_the_whitelist_the_code_accepts(monkeypatch):
@@ -862,3 +891,165 @@ def test_compose_contains_no_credential_or_local_absolute_path():
     assert not _WINDOWS_ABSOLUTE_PATH.search(text)
     # the only credential-related text is the persisted location
     assert "/data/secrets" in text
+
+
+# ── B1: the delivery Compose file (prebuilt image, manual start, ro data) ───
+
+DELIVERY_IMAGE = "auto-tune:site-repairs-20261201"
+
+
+def _delivery_compose() -> dict:
+    return yaml.safe_load(DELIVERY_COMPOSE.read_text(encoding="utf-8"))
+
+
+def _split_mount(spec: object) -> tuple[str, str, str]:
+    """``(source, target, mode)`` for a short Compose volume specification.
+
+    The delivery sources contain a Compose interpolation with its own colon
+    (``${AUTO_TUNE_DATA_DIR:?...}``), so the target is taken from the right and
+    the source is everything before it.
+    """
+    text = str(spec)
+    mode = ""
+    body = text
+    if text.endswith(":ro") or text.endswith(":rw"):
+        body, mode = text.rsplit(":", 1)
+    source, target = body.rsplit(":", 1)
+    return source, target, mode
+
+
+def _delivery_mounts() -> dict[str, tuple[str, str]]:
+    volumes = _delivery_compose()["services"]["studio"]["volumes"]
+    mounts: dict[str, tuple[str, str]] = {}
+    for volume in volumes:
+        source, target, mode = _split_mount(volume)
+        mounts[target] = (source, mode)
+    return mounts
+
+
+def test_delivery_compose_runs_one_prebuilt_versioned_image():
+    """The delivery host only loads the image; it must not need the source tree,
+    a Dockerfile or a build step."""
+    services = _delivery_compose()["services"]
+
+    assert list(services) == ["studio"]
+    service = services["studio"]
+    assert service["image"] == DELIVERY_IMAGE
+    assert service["image"].endswith(":latest") is False
+    assert "build" not in service, "the delivery Compose must not build anything"
+    assert "dockerfile" not in service
+    assert service["pull_policy"] == "never", (
+        "the delivery host loads the image locally; no registry is contacted")
+
+
+def test_delivery_compose_starts_manually_until_the_resource_acceptance():
+    """Auto-start is only enabled after the idle/training resource comparison is
+    accepted; the shipped delivery file therefore declares ``restart: "no"``."""
+    assert _delivery_compose()["services"]["studio"]["restart"] == "no"
+
+
+def test_delivery_compose_reuses_the_development_service_contract():
+    """One product contract, two Compose files: the parts that define how the
+    Studio runs are identical to compose.yaml."""
+    development = _compose()["services"]["studio"]
+    delivery = _delivery_compose()["services"]["studio"]
+
+    assert delivery["container_name"] == development["container_name"]
+    # The delivery adds the display-only container -> server location mapping;
+    # every other environment value is identical.
+    development_env = dict(development["environment"])
+    delivery_env = dict(delivery["environment"])
+    mapping = delivery_env.pop("AUTO_TUNE_PATH_MAPPINGS", None)
+    assert mapping and "AUTO_TUNE_PATH_MAPPINGS" not in development_env
+    assert delivery_env == development_env
+    assert delivery["ports"] == development["ports"]
+    assert delivery["shm_size"] == development["shm_size"]
+    assert delivery["deploy"] == development["deploy"]
+
+
+def test_delivery_compose_mounts_the_customer_datasets_read_only_from_a_variable():
+    """The raw dataset share is an input: it is mounted read-only, and its host
+    path is required from the operator instead of being assumed."""
+    source, mode = _delivery_mounts()["/data/datasets"]
+
+    assert mode == "ro"
+    assert "AUTO_TUNE_DATASETS_DIR:?" in source, "the host path must be required"
+    assert ":-" not in source, "a silent default could point at a wrong dataset"
+    assert "./docker-data" not in source
+
+
+def test_delivery_compose_writes_every_output_directory_into_the_acceptance_root():
+    """Configuration, logs, index, training runs and weights all live under the
+    acceptance directory the operator provides; nothing is defaulted."""
+    mounts = _delivery_mounts()
+
+    assert set(mounts) == {
+        "/data/config",
+        "/data/datasets",
+        "/data/home",
+        "/data/secrets",
+        "/opt/auto-tune/detect",
+        "/opt/auto-tune/log",
+        "/opt/auto-tune/models/weights",
+        "/opt/auto-tune/runs",
+    }
+    for target, (source, mode) in mounts.items():
+        if target in ("/data/datasets", "/data/home", "/data/secrets"):
+            continue
+        assert mode == "", f"{target} must stay writable (the Studio writes there)"
+        assert "AUTO_TUNE_DATA_DIR:?" in source, (
+            f"{target} must come from the required acceptance directory")
+        assert ":-" not in source, f"{target} must not fall back to a default"
+        assert "./docker-data" not in source
+
+
+def test_delivery_compose_only_the_input_shares_are_read_only():
+    mounts = _delivery_mounts()
+    read_only = {target for target, (_, mode) in mounts.items() if mode == "ro"}
+
+    assert read_only == {"/data/datasets", "/data/home"}
+
+
+def test_delivery_compose_mounts_the_server_home_read_only_at_data_home():
+    """The server home range is an input and is mounted read-only at /data/home.
+
+    It is deliberately not mounted over /home: the image's own /home/studio is
+    the runtime account's HOME, and replacing it would break the Studio.
+    """
+    source, mode = _delivery_mounts()["/data/home"]
+
+    assert mode == "ro"
+    assert "AUTO_TUNE_HOME_DIR" in source
+    assert "/home/studio" not in source
+
+
+def test_delivery_compose_keeps_the_credential_named_volume():
+    """A host bind mount would be created root-owned and the unprivileged runtime
+    user could not save a key; the delivery keeps the named volume."""
+    compose = _delivery_compose()
+    mounts = _delivery_mounts()
+
+    assert mounts["/data/secrets"] == ("secrets", "")
+    assert "secrets" in (compose.get("volumes") or {})
+    definition = (compose.get("volumes") or {}).get("secrets") or {}
+    assert definition.get("external") in (None, False)
+    assert (definition.get("driver_opts") or {}).get("device") is None
+
+
+def test_delivery_compose_requests_the_gpu_and_the_shared_memory_budget():
+    service = _delivery_compose()["services"]["studio"]
+
+    assert service["deploy"]["resources"]["reservations"]["devices"] == [
+        {"driver": "nvidia", "count": "all", "capabilities": ["gpu"]}
+    ]
+    assert _require_shm_size_at_least_1gib(service["shm_size"]) >= _GIB
+    assert str(service["ports"][0]) == "127.0.0.1:${AUTO_TUNE_PORT:-8000}:8000"
+
+
+def test_delivery_compose_contains_no_credential_or_local_absolute_path():
+    text = DELIVERY_COMPOSE.read_text(encoding="utf-8")
+    for forbidden in ("api_key", "apikey", "token", "password", "sk-", "your_"):
+        assert forbidden.lower() not in text.lower(), f"delivery compose leaks {forbidden!r}"
+    assert not _WINDOWS_ABSOLUTE_PATH.search(text)
+    assert "/data/secrets" in text
+    assert "777" not in text, "no world-writable mode is ever set"

@@ -6,6 +6,7 @@ from dataclasses import FrozenInstanceError
 from pathlib import Path
 
 import pytest
+from PIL import Image
 
 from auto_tune.modules.dataset_snapshot import (
     DatasetSnapshot,
@@ -31,7 +32,7 @@ def write_sample(root: Path, relative_image: str,
     """Create an image (and optional sibling .txt label) under ``root``."""
     image = root / relative_image
     image.parent.mkdir(parents=True, exist_ok=True)
-    image.write_bytes((relative_image + "-image").encode())
+    Image.new("RGB", (16, 16), color=(30, 60, 90)).save(image, format="PNG")
     label = image.with_suffix(".txt")
     if label_text is not None:
         label.write_text(label_text, encoding="utf-8")
@@ -136,7 +137,6 @@ def test_discover_rejects_less_than_two_images(tmp_path):
     "0 nan 0.5 0.2 0.2\n",                  # NaN coordinate
     "0 0.5 inf 0.2 0.2\n",                  # Infinity coordinate
     "0 1.5 0.5 0.2 0.2\n",                  # x_center out of [0,1]
-    "0 0.5 0.5 0 0.2\n",                    # zero width
     "0 0.5 0.5 0.2 -0.1\n",                 # negative height
 ])
 def test_discover_rejects_invalid_labels(tmp_path, bad_label):
@@ -144,6 +144,27 @@ def test_discover_rejects_invalid_labels(tmp_path, bad_label):
     write_sample(tmp_path, "b.jpg", label_text=bad_label)
     with pytest.raises(SnapshotValidationError):
         discover_samples(tmp_path, {0: "defect"})
+
+
+def test_official_audit_skips_whole_invalid_image_and_keeps_counts(tmp_path):
+    write_sample(tmp_path, "a.jpg", label_text="0 0.5 0.5 0.2 0.2\n")
+    write_sample(tmp_path, "b.jpg", label_text="0 0.5 0.5 0.2 0.2\n")
+    write_sample(tmp_path, "bad.jpg", label_text="0 0.5 1.019792 0.2 0.2\n")
+    # Zero-size boxes and duplicate rows are accepted by the locked official
+    # rules and must not be rejected by a stricter custom check.
+    write_sample(tmp_path, "zero.jpg", label_text="0 0.5 0.5 0 0\n")
+    write_sample(tmp_path, "dup.jpg", label_text="0 0.5 0.5 0.2 0.2\n0 0.5 0.5 0.2 0.2\n")
+
+    from auto_tune.modules.dataset_snapshot.service import discover_samples_with_audit
+
+    layout, samples, audit = discover_samples_with_audit(tmp_path, {0: "defect"})
+    assert layout == "flat"
+    assert [s.relative_image for s in samples] == ["a.jpg", "b.jpg", "dup.jpg", "zero.jpg"]
+    assert audit.total_images == 5
+    assert audit.usable_images == 4
+    assert audit.skipped_images == 1
+    assert audit.duplicate_rows == 1
+    assert audit.skipped_details()[0]["image"] == "bad.jpg"
 
 
 def test_discover_rejects_reparse_point(tmp_path):

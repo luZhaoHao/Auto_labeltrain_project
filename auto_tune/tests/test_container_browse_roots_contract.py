@@ -112,12 +112,14 @@ def _seed_indexed_run(run_dir, run_name="train1"):
 # ── the declared namespace: portable, and the same on every host ──
 
 
-def test_the_shipped_roots_are_the_dataset_share_and_the_detect_directory():
+def test_the_shipped_roots_are_the_dataset_share_detect_and_server_home():
     from auto_tune.delivery.preflight import CONTAINER_APP_ROOT, CONTAINER_DATASETS_DIR
+    from auto_tune.delivery.runtime import CONTAINER_HOME_ROOT
 
     assert CONTAINER_INPUT_ROOTS == (
         CONTAINER_DATASETS_DIR.as_posix(),
         (CONTAINER_APP_ROOT / "detect").as_posix(),
+        CONTAINER_HOME_ROOT,
     )
 
 
@@ -135,6 +137,29 @@ def test_the_retired_runs_directory_is_never_offered(monkeypatch):
     assert retired not in offered
     assert offered == [str(Path(root).resolve(strict=False))
                        for root in CONTAINER_INPUT_ROOTS]
+
+
+def test_browse_roots_show_the_server_path_beside_the_container_path(
+        monkeypatch, tmp_path):
+    """The server-home mapping is visible where the operator browses it."""
+    datasets = tmp_path / "datasets"
+    home = tmp_path / "home"
+    detect = tmp_path / "detect"
+    for path in (datasets, home, detect):
+        path.mkdir()
+    monkeypatch.setattr(app_mod, "resolve_input_allowed_roots",
+                        lambda: (datasets, detect, home))
+    monkeypatch.setattr(app_mod, "_path_mappings", lambda: {
+        str(home.resolve()): "/home",
+    })
+    monkeypatch.setitem(app_mod.APP_CONFIG, "input_safety", {"allowed_roots": []})
+
+    resp = _client().post("/api/browse-folder", json={"path": ""})
+
+    assert resp.status_code == 200
+    home_entry = [entry for entry in resp.json()["entries"]
+                  if entry["path"] == str(home.resolve())][0]
+    assert home_entry["server_path"] == "/home"
 
 
 def test_the_environment_roots_bound_the_policy_the_api_builds(monkeypatch):

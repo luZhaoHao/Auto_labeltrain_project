@@ -435,22 +435,16 @@ def test_train_best_rejects_missing_training_config_field(tmp_path, monkeypatch,
     _assert_zero_side_effects(tmp_path, launched, source, app_mod)
 
 
-@pytest.mark.parametrize("label,drifting", [
-    ("batch", {"batch": 8}),
-    ("imgsz", {"imgsz": 96}),
-    ("device", {"device": "1"}),
-])
-def test_train_best_rejects_conditions_that_differ_from_the_study(
-        tmp_path, monkeypatch, source, label, drifting):
-    """正式训练除 epochs 外的条件冻结：与 execution 事实不一致 → 零启动拒绝。"""
+def test_train_best_rejects_a_device_that_differs_from_the_study(
+        tmp_path, monkeypatch, source):
+    """设备仍由研究执行条件冻结：不一致 → 零启动拒绝。"""
     app_mod, launched = _patch_app(monkeypatch, tmp_path, source)
     study_bytes = (source.root / source.study_id / "study.json").read_bytes()
     exec_bytes = (source.root / source.study_id / "execution.json").read_bytes()
-    resp = _post(app_mod, source.study_id, _valid_body(source, epochs=2, **drifting))
-    assert resp.status_code == 422, label
+    resp = _post(app_mod, source.study_id, _valid_body(source, epochs=2, device="1"))
+    assert resp.status_code == 422
     body = resp.json()
-    # 合法但被冻结的取值不是“字段格式错误”，而是配置冲突 → 稳定配置错误
-    assert body["error_code"] == "HPO_INVALID_CONFIG", label
+    assert body["error_code"] == "HPO_INVALID_CONFIG"
     assert body["error"] and body["next_action"]
     assert set(body) == {"error_code", "error", "next_action"}
     assert "已有训练" not in body["error"]
@@ -458,6 +452,84 @@ def test_train_best_rejects_conditions_that_differ_from_the_study(
     # HPO 事实完全没有被改写
     assert (source.root / source.study_id / "study.json").read_bytes() == study_bytes
     assert (source.root / source.study_id / "execution.json").read_bytes() == exec_bytes
+
+
+def test_train_best_applies_confirmed_batch_and_imgsz_changes(
+        tmp_path, monkeypatch, source):
+    """已批准契约：batch/imgsz 可在启动前确认并按新条件执行。"""
+    app_mod, launched = _patch_app(monkeypatch, tmp_path, source)
+    resp = _post(app_mod, source.study_id,
+                 _valid_body(source, epochs=2, batch=8, imgsz=96))
+    assert resp.status_code == 202, resp.text
+    payload = resp.json()
+    assert payload["training_config"]["batch"] == 8
+    assert payload["training_config"]["imgsz"] == 96
+    assert payload["differences"]["batch"] == {"original": 4, "requested": 8}
+    assert payload["differences"]["imgsz"] == {"original": 64, "requested": 96}
+    assert launched, "formal training must start one subprocess"
+    cmd = launched[0]
+    assert "batch=8" in cmd and "imgsz=96" in cmd
+    args = _read_yaml(tmp_path / "detect" / "train1" / "args.yaml")
+    assert args["batch"] == 8 and args["imgsz"] == 96
+
+
+def test_formal_training_resolves_a_selected_controlled_model(source, tmp_path):
+    """受控模型选择必须由注入的解析器按当前库事实重建，不得信任客户端路径。"""
+    from dataclasses import dataclass
+
+    from auto_tune.modules.run_state.manager import RunManager
+    from auto_tune.ui.hpo_training import (
+        FormalTrainingConfig,
+        resolve_hpo_formal_training,
+    )
+
+    model_id = "sha256:" + "a" * 64
+    second = tmp_path / "yolov8m.pt"
+    second.write_bytes(b"controlled-model-bytes")
+
+    @dataclass
+    class Record:
+        model_id: str
+        name: str
+        path: object
+
+    def resolver(requested):
+        assert requested == model_id
+        return Record(model_id=model_id, name="yolov8m.pt", path=second)
+
+    verified = resolve_hpo_formal_training(
+        source.service, source.runner, RunManager(), source.study_id,
+        source.top.trial_id,
+        FormalTrainingConfig(epochs=2, batch=4, imgsz=64,
+                             device=source.exec_config.device,
+                             model_id=model_id),
+        model_resolver=resolver,
+    )
+    assert verified.effective["model"] == str(second)
+    assert verified.model == {"model_id": model_id,
+                              "name": "yolov8m.pt", "source": "selected"}
+    assert verified.differences["model"] == {
+        "original": "fixture.pt", "requested": "yolov8m.pt"}
+
+
+def test_formal_training_refuses_a_model_id_without_a_resolver(source):
+    from auto_tune.modules.hpo import HpoError
+    from auto_tune.modules.run_state.manager import RunManager
+    from auto_tune.ui.hpo_training import (
+        FormalTrainingConfig,
+        resolve_hpo_formal_training,
+    )
+
+    with pytest.raises(HpoError) as excinfo:
+        resolve_hpo_formal_training(
+            source.service, source.runner, RunManager(), source.study_id,
+            source.top.trial_id,
+            FormalTrainingConfig(
+                epochs=2, batch=4, imgsz=64,
+                device=source.exec_config.device,
+                model_id="sha256:" + "b" * 64),
+        )
+    assert excinfo.value.code == "HPO_INVALID_CONFIG"
 
 
 def test_train_best_binding_drift_zero_start(tmp_path, monkeypatch, source):
@@ -550,8 +622,12 @@ def test_train_best_uses_new_conditions_and_authoritative_params(
         assert payload["train_name"] == "train1"
         assert payload["source"]["trial_id"] == source.top.trial_id
         assert payload["source"]["value"] == 0.9
-        assert payload["training_config"] == {"epochs": 2, "batch": 4,
+        assert payload["training_config"] == {"model": "fixture.pt",
+                                              "model_id": None,
+                                              "epochs": 2, "batch": 4,
                                               "imgsz": 64, "device": "0"}
+        assert payload["model"] == {"model_id": None, "name": "fixture.pt",
+                                    "source": "study"}
         # 正常情况下差异只可能来自 epochs
         assert payload["differences"] == {"epochs": {"original": 10,
                                                      "requested": 2}}
@@ -576,10 +652,15 @@ def test_train_best_uses_new_conditions_and_authoritative_params(
         assert meta["mode"] == "formal"
         assert meta["study_id"] == source.study_id
         assert meta["trial_id"] == source.top.trial_id
-        assert meta["training_config"] == {"epochs": 2, "batch": 4, "imgsz": 64,
+        assert meta["training_config"] == {"model": "fixture.pt",
+                                           "model_id": None,
+                                           "epochs": 2, "batch": 4, "imgsz": 64,
                                            "device": "0"}
-        assert meta["original_conditions"] == {"epochs": 10, "batch": 4,
-                                              "imgsz": 64, "device": "0"}
+        assert meta["original_conditions"] == {"model": "fixture.pt",
+                                               "epochs": 10, "batch": 4,
+                                               "imgsz": 64, "device": "0"}
+        assert meta["model"] == {"model_id": None, "name": "fixture.pt",
+                                 "source": "study"}
         assert meta["differences"] == {"epochs": {"original": 10, "requested": 2}}
         assert meta["search_params"]["optimizer"] == source.top.candidate_params["optimizer"]
 

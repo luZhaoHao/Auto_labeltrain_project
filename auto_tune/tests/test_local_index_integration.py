@@ -1,11 +1,13 @@
 """Task 4: integration of the local index with finalizer, loop and split API."""
 
 import json
+
 import os
 from pathlib import Path
 
 import pytest
 from fastapi.testclient import TestClient
+from PIL import Image
 
 from auto_tune.modules.agent_engine.loop import run_tuning_loop
 from auto_tune.modules.local_index import LocalIndexService
@@ -207,7 +209,8 @@ def _make_source(tmp_path):
     source = tmp_path / "source"
     source.mkdir(exist_ok=True)
     for i in range(4):
-        (source / f"img{i}.jpg").write_bytes(f"image-{i}".encode())
+        Image.new("RGB", (32, 32), color=(i * 10 % 255, 20, 30)).save(
+            source / f"img{i}.jpg", format="PNG")
         (source / f"img{i}.txt").write_text("0 0.5 0.5 0.2 0.2\n", encoding="utf-8")
     (source / "data.yaml").write_text("names:\n  0: defect\nnc: 1\n", encoding="utf-8")
     return source
@@ -299,3 +302,28 @@ def test_split_index_failure_keeps_snapshot_success(tmp_path, monkeypatch):
     assert data["status"] == "success"
     assert data["index_warning"]["error_code"] == "LOCAL_INDEX_PERSIST_FAILED"
     assert data["index_warning"]["message"] == "数据集已创建，但本地索引更新失败"
+
+
+@pytest.mark.parametrize(
+    "returncode,cancelled,expected",
+    [(-15, True, "cancelled"), (0, True, "cancelled"),
+     (-15, False, "failed"), (0, False, "completed")],
+)
+def test_manual_terminal_history_matches_confirmed_process_outcome(tmp_path, returncode, cancelled, expected):
+    run_dir = _make_run(tmp_path, "terminal_match")
+    service = LocalIndexService(_cfg(tmp_path))
+    service.initialize()
+    app_mod._running_training.clear()
+    event = app_mod._finalize_and_build_event(
+        returncode, run_dir, "terminal_match", {},
+        str(tmp_path / "log"), None, cancelled=cancelled,
+        runtime_run_id="manual:terminal-match", local_index_service=service,
+    )
+    assert event["result"]["status"] == expected
+    history = json.loads((tmp_path / "log" / "experiment_history.json").read_text("utf-8"))
+    assert history["experiments"][0]["status"] == expected
+    assert service.get_experiment("manual:terminal-match")["status"] == expected
+    if cancelled:
+        assert event["status"] == "cancelled"
+        assert event["level"] == "info"
+        assert event["result"]["error"]["error_type"] == "user_cancelled"

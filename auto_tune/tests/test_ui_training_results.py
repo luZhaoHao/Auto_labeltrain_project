@@ -1726,6 +1726,44 @@ def test_direct_training_resolves_a_controlled_model_id(tmp_path, monkeypatch):
         stack["app"]._running_training.clear()
 
 
+def test_direct_training_falls_back_to_the_authoritative_yolov8m(
+        tmp_path, monkeypatch):
+    """With no explicit config the single default is yolov8m.pt, not a page-only
+    fallback that leaves the server on another weight."""
+    store, _ = _controlled_store(tmp_path, monkeypatch, files=("yolov8m.pt",))
+    stack = _start_training_stack(tmp_path, monkeypatch)
+    monkeypatch.setitem(stack["app"].APP_CONFIG, "project", {})
+    monkeypatch.setitem(stack["app"].APP_CONFIG, "training", {"patience": 20})
+    try:
+        resp = stack["client"].post("/api/training/start", json={
+            "data_yaml": str(tmp_path / "data.yaml"), "epochs": 1,
+        })
+        assert resp.status_code == 200, resp.text
+        args = _written_args(stack["detect_dir"])
+        assert Path(args["model"]) == store.resolve_configured_name("yolov8m.pt")
+    finally:
+        stack["app"]._running_training.clear()
+
+
+def test_a_missing_default_weight_is_reported_and_never_downloaded(
+        tmp_path, monkeypatch):
+    _controlled_store(tmp_path, monkeypatch, files=())
+    stack = _start_training_stack(tmp_path, monkeypatch)
+    monkeypatch.setitem(stack["app"].APP_CONFIG, "project", {})
+    monkeypatch.setitem(stack["app"].APP_CONFIG, "training", {"patience": 20})
+    try:
+        resp = stack["client"].post("/api/training/start", json={
+            "data_yaml": str(tmp_path / "data.yaml"), "epochs": 1,
+        })
+        assert resp.status_code == 404
+        assert resp.json()["error_code"] == "MODEL_NOT_FOUND"
+        assert "yolov8m" in resp.json()["error"] or "上传" in resp.json()["error"]
+        assert not list((tmp_path / "models" / "weights").glob("*.pt"))
+        assert not stack["started"], "no process may start without a real weight"
+    finally:
+        stack["app"]._running_training.clear()
+
+
 def test_direct_training_uses_the_configured_weight_from_the_controlled_library(
         tmp_path, monkeypatch):
     store, _ = _controlled_store(tmp_path, monkeypatch, files=("yolov8n.pt",),
@@ -1822,12 +1860,11 @@ def test_direct_training_never_downloads_an_absent_default_weight(tmp_path, monk
 
 
 @pytest.mark.parametrize("override", [
-    {"model_id": "sha256:" + "a" * 64},
     {"model": "yolov8n.pt"},
     {"model": "C:\\models\\evil.pt"},
     {"model": ""},
 ])
-def test_llm_tuning_rejects_any_model_override(tmp_path, monkeypatch, override):
+def test_llm_tuning_rejects_any_raw_model_override(tmp_path, monkeypatch, override):
     from fastapi.testclient import TestClient
     from auto_tune.ui import app as app_mod
 
@@ -1850,3 +1887,181 @@ def test_llm_tuning_rejects_any_model_override(tmp_path, monkeypatch, override):
         assert not (tmp_path / "log" / "tuning_running.json").exists()
     finally:
         app_mod._running_training.clear()
+
+
+# ── 同条件验证与训练监控身份：真实 JS 行为（旧正式 A → 验证 B） ──────
+
+
+@monitor_node
+def test_verification_follows_its_own_runtime_identity(tmp_path):
+    """旧正式 A 已完成时，同条件验证 B 必须按本次 runtime 身份接管监控；
+    A 的后台轮询迟到也不能抢回，B 的终态只显示它自己的指标与日志。"""
+    facts = _run_intelligent_scenario("verification_takeover", _training_runs(), tmp_path)
+
+    assert facts["startQueued"] is True
+    before = facts["before"]
+    assert before["monitorRunId"] is not None
+    assert before["cards"]["map50"] == "0.8100"
+    assert "train8" in (before["log"] or "")
+    old_run_id = before["monitorRunId"]
+
+    claim = facts["afterClaim"]
+    # 接管到本次验证运行：身份换成 B，旧指标/报告/日志被清空
+    assert claim["monitorRunId"] != old_run_id
+    assert claim["verificationRunId"] == claim["monitorRunId"]
+    assert claim["cards"]["epochs"] == "—"
+    assert claim["cards"]["map50"] == "—"
+    assert claim["cards"]["reportVisible"] is False
+    assert claim["badge"]["text"] == "运行中"
+    assert claim["stopDisplay"] == "inline-flex"
+    assert "train8" not in (claim["log"] or "")
+    assert "B epoch 1/10" in (claim["log"] or "")
+
+    # A 的轮询迟到：身份、指标、徽章、日志都保持 B 的事实
+    late = facts["afterLateA"]
+    assert late["monitorRunId"] == claim["monitorRunId"]
+    assert late["cards"] == claim["cards"]
+    assert late["badge"] == claim["badge"]
+    assert late["log"] == claim["log"]
+    assert "train8" not in (late["log"] or "")
+
+    # B 完成：只投影 B 自己的终态
+    terminal = facts["bTerminal"]
+    assert terminal["monitorRunId"] == claim["monitorRunId"]
+    assert terminal["cards"]["epochs"] == "10"
+    assert terminal["cards"]["map50"] == "0.5500"
+    assert terminal["cards"]["map5095"] == "0.4000"
+    assert terminal["badge"]["text"] == "已完成"
+    assert terminal["stopDisplay"] == "none"
+    assert "train8" not in (facts["log"] or "")
+    assert "B epoch 10/10" in (facts["log"] or "")
+
+    # 只按 B 的 runtime 身份订阅；验证期间不再订阅 A
+    assert facts["runBStreamRequested"] is True
+    assert facts["runAStreamRequests"] == 1
+
+
+@monitor_node
+def test_verification_cancel_shows_its_own_terminal(tmp_path):
+    """验证 B 被取消：监控显示 B 自己的“已取消”，不残留 A 的事实。"""
+    facts = _run_intelligent_scenario("verification_cancel", _training_runs(), tmp_path)
+    state = facts["facts"]
+    assert state["verificationRunId"] == state["monitorRunId"]
+    assert state["badge"]["text"] == "已取消"
+    assert state["stopDisplay"] == "none"
+    assert "B epoch 1/10" in (facts["log"] or "")
+    assert "train8" not in (facts["log"] or "")
+
+
+@monitor_node
+def test_verification_start_failure_does_not_take_over_monitor(tmp_path):
+    """验证请求网络失败：不接管监控、不伪造成功，原 A 与按钮保持可用。"""
+    facts = _run_intelligent_scenario("verification_start_failure",
+                                      _training_runs(), tmp_path)
+    # 监控事实完全不变
+    assert facts["after"]["monitorRunId"] == facts["before"]["monitorRunId"]
+    assert facts["after"]["cards"] == facts["before"]["cards"]
+    assert facts["after"]["log"] == facts["before"]["log"]
+    # 没有声明任何验证身份，按钮恢复可重试
+    assert facts["stateRunId"] is None
+    assert facts["verifyDisabled"] is False
+    assert "结果未知" in (facts["hint"] or "")
+
+
+@monitor_node
+def test_verification_refresh_reconnects_to_its_run_not_the_old_formal(tmp_path):
+    """刷新后按已持久化的验证身份重连 B，研究关联的旧正式 A 不得抢占首屏。"""
+    facts = _run_intelligent_scenario("verification_refresh_reconnect",
+                                      _training_runs(), tmp_path)
+    state = facts["facts"]
+    assert state["verificationRunId"] == state["monitorRunId"]
+    assert "恢复连接 B epoch 3/10" in (facts["log"] or "")
+    assert facts["runARequested"] is False
+    assert len(facts["requestedRuns"]) == 1
+    assert "manual:99999999-2222-4222-8222-222222222222" in facts["requestedRuns"][0]
+
+
+@monitor_node
+def test_shared_stop_targets_the_verification_run(tmp_path):
+    """共享监控的停止只提交当前验证运行的身份；失败保留按钮与稳定原因。"""
+    facts = _run_intelligent_scenario("verification_stop_targets_run",
+                                      _training_runs(), tmp_path)
+    assert facts["requestedRunId"] == facts["expectedRunId"]
+    assert facts["visibleWhilePending"] == "inline-flex"
+    assert facts["disabledWhilePending"] is True
+    # 停止失败：按钮保留且可重试，提示稳定原因，绝不伪装成已停止
+    assert facts["stopAfterFailure"] == "inline-flex"
+    assert facts["disabledAfterFailure"] is False
+    assert "RUN_ID_MISMATCH" in (facts["note"] or "")
+
+
+# ── 迟到的验证启动结果：归属已变时绝无权改 UI/state/storage/监控 ──────────
+
+_LATE_VERIFICATION_SCENARIOS = [
+    "verification_late_success_study_switch",
+    "verification_late_http_error_study_switch",
+    "verification_late_network_error_study_switch",
+    "verification_late_eof_study_switch",
+    "verification_late_invalid_json_study_switch",
+    "verification_late_after_roundtrip",
+    "verification_late_after_mode_leave",
+    "verification_late_after_formal_view",
+]
+
+
+@monitor_node
+@pytest.mark.parametrize("scenario", _LATE_VERIFICATION_SCENARIOS)
+def test_stale_verification_start_is_ignored_after_focus_change(tmp_path, scenario):
+    """启动流迟到时（切研究 / A→B→A / 离开 HPO / 显式查看正式 run），旧回调的
+    成功、HTTP 失败、网络失败、EOF、无效 JSON 一律不得认领监控、写 localStorage、
+    改写提示或重新启用按钮——即使回传的是合法的 runtime run_id。"""
+    facts = _run_intelligent_scenario(scenario, _training_runs(), tmp_path)
+
+    assert facts["startQueued"] is True, scenario
+    # 迟到的启动结果不得认领验证归属，也不得订阅它的 runtime 流
+    assert facts["verificationRunId"] is None, scenario
+    assert facts["verificationStudyId"] is None, scenario
+    assert facts["monitorRunId"] != facts["expectedLateRun"], scenario
+    assert facts["lateRunStreamRequested"] is False, scenario
+    # 旧回调不得重新启用/改写按钮、提示或写回旧 localStorage
+    assert facts["verifyDisabled"] == facts["verifyDisabledBeforeLate"], scenario
+    assert facts["hint"] == facts["hintBeforeLate"], scenario
+    assert facts["stored"] == facts["storedBeforeLate"] is None, scenario
+    # 监控不得被切成“运行中”，也不得出现旧启动流的消息
+    assert facts["facts"]["badge"]["text"] != "运行中", scenario
+    assert "迟到 A 启动" not in (facts["facts"]["log"] or ""), scenario
+
+
+@monitor_node
+def test_new_verification_request_supersedes_the_old_one(tmp_path):
+    """同一研究连续两次验证：旧请求先回传身份也必须被丢弃，新请求按自己的
+    runtime 身份正常绑定，旧的身份绝不订阅或落盘。"""
+    facts = _run_intelligent_scenario("verification_new_request_replaces_old",
+                                      _training_runs(), tmp_path)
+
+    assert facts["startRequests"] == 2
+    old = facts["afterOld"]
+    assert old["verificationRunId"] is None
+    assert old["verificationStudyId"] is None
+    assert old["stored"] is None
+    assert old["monitorRunId"] != facts["expectedOldRun"]
+
+    final = facts["final"]
+    assert final["verificationRunId"] == facts["expectedNewRun"]
+    assert final["verificationStudyId"] is not None
+    assert final["monitorRunId"] == facts["expectedNewRun"]
+    assert facts["oldRunStreamRequested"] is False
+    assert facts["newRunStreamRequested"] is True
+    assert facts["streamHeld"] is True
+
+
+@monitor_node
+def test_verification_claim_swallows_cancel_rejection(tmp_path):
+    """认领后断开启动流时 ``reader.cancel()`` 返回的拒绝必须被吞掉，绝不产生
+    未处理拒绝；正常绑定不受影响。"""
+    facts = _run_intelligent_scenario("verification_cancel_rejection_is_handled",
+                                      _training_runs(), tmp_path)
+    assert facts["claimed"]["verificationRunId"] == facts["expectedRun"]
+    assert facts["claimed"]["monitorRunId"] == facts["expectedRun"]
+    assert facts["unhandledCount"] == 0
+    assert facts["streamHeld"] is True

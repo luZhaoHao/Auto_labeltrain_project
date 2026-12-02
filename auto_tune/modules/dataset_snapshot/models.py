@@ -1,6 +1,6 @@
 """Immutable dataset snapshot domain models and error contract (Studio S1.2)."""
 
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 
@@ -87,3 +87,4 @@ class DatasetSnapshot:
     manifest_digest: str
     reused: bool
     samples: tuple[SnapshotSample, ...] = ()
+    label_audit: dict = field(default_factory=dict)

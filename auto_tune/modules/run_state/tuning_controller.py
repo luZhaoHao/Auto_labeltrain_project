@@ -229,6 +229,14 @@ class TuningRunController:
                         "summary_persistence_status": result.get("summary_persistence_status"),
                         # Public-safe projection only (short ids / names).
                         "reference_dataset": result.get("reference_dataset"),
+                        # Frozen exploration ratio identity. Old results have no
+                        # these fields; the client must show "unknown / not
+                        # recorded in history" instead of guessing 100%.
+                        "train_ratio_percent": result.get("train_ratio_percent"),
+                        "train_subset": result.get("train_subset"),
+                        # Conditions confirmed before the run (model id/name,
+                        # size, batch, reference originals, differences).
+                        "training_conditions": result.get("training_conditions"),
                     }
                 stamped = self.broker.publish({
                     "status": terminal_status, "phase": "terminal",
@@ -243,6 +251,9 @@ class TuningRunController:
                     event_type="tuning_terminal",
                     message=terminal_msg,
                     seq=stamped["event_seq"],
+                    # Only a completed run owns a result card; a failed/cancelled
+                    # task must never expose a (possibly stale) result.
+                    result=projected if terminal_status == "completed" else None,
                 )
                 self._persist()
             except Exception:

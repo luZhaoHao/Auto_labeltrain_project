@@ -117,11 +117,15 @@ def test_mode_submission_sends_the_complete_mode_for_every_route(tmp_path):
     # 同一模式只有一个可见主操作
     assert result["hpoStartVisible"] is True
     assert result["llmStartVisible"] is False
-    # LLM 提交体里绝不出现任何权重要求：模型权重只能继承参考运行的 args.yaml
+    # LLM 提交体只提交受控 model_id 与确认的尺寸/batch（空 = 继承参考运行）；
+    # 绝不接受原始 model 名称/路径。
     for body in result["llmBodies"]:
-        assert "model_id" not in body, body
         assert "model" not in body, body
+        assert "model_id" in body, body
+        assert "imgsz" in body and "batch" in body, body
         assert body["mode"] in ("dry_run", "keep_params", "full")
+        # LLM default ratio is 100 and is sent explicitly.
+        assert body["train_ratio_percent"] == 100, body
 
 
 # ── F1.1-C Task 2：原参考基线仍为总体最佳时的完成态展示 ──────────────
@@ -149,7 +153,20 @@ def test_kept_reference_baseline_is_presented_as_the_overall_best(tmp_path):
     assert "原参考训练" in kept["title"]
     # 调优轮次最佳只作为次级信息出现（带次级标签，不占用总体最佳标题）
     assert "train60" in kept["text"]
+    # 旧结果没有比例字段：显示未知，绝不猜成 100%。
+    assert "未知（历史未记录）" in kept["text"]
     assert "本次调优轮次中最佳" in kept["text"]
+
+
+def test_restored_best_card_shows_the_actual_ratio_and_conditions(tmp_path):
+    facts = _run_page("reference_baseline_best", tmp_path)
+    ratio = facts["withRatio"]
+    assert ratio["visible"] is True
+    assert "训练数据比例: 50%" in ratio["text"]
+    assert "6/12" in ratio["text"]
+    assert "本次确认的训练条件" in ratio["text"]
+    assert "yolov8m.pt" in ratio["text"]
+    assert "与参考运行不同" in ratio["text"]
 
 
 def test_kept_reference_baseline_without_a_score_shows_a_dash(tmp_path):
@@ -328,8 +345,9 @@ def test_only_the_controlled_library_supplies_weights_on_the_page(tmp_path):
     # 自由文本权重输入已被移除；整页只有一个文件控件（不复制上传入口）
     assert facts["counts"]["staleFreeTextInput"] == 0
     assert facts["counts"]["fileInputs"] == 1
-    # LLM 配置区没有任何权重选择器 / 上传控件
-    assert facts["llmWeightControls"] == []
+    # LLM 配置区只允许一个受控模型选择器（已批准切换契约）；不得有自由输入、
+    # 路径或上传控件。
+    assert facts["llmWeightControls"] == ["llmModelSelect"]
     # 两个选择器的 value 只能是安全 model_id，绝不出现服务器路径
     for values in (facts["hpoValues"], facts["trainValues"]):
         assert values, values
@@ -674,18 +692,19 @@ def test_technical_details_are_collapsed_while_bindings_are_direct():
     assert details["modelSelectEnabled"] is True
 
 
-def test_formal_training_only_lets_the_user_change_epochs():
+def test_formal_training_allows_the_approved_condition_fields():
     facts = _run("layout_and_defaults")
-    # 当前普通训练配置的正式默认轮数，绝不是研究的 1 轮
+    # 产品目标默认 m/640/16/100（服务端 formal_target），不是研究的 1 轮。
     assert facts["formalEpochs"] == "100"
-    # batch/imgsz/device 不是输入框，只按当前研究的权威执行条件展示
-    assert facts["formalInputs"] == ["hpoFormalEpochs"]
+    # 已批准切换契约：模型/尺寸/batch/轮数可确认；device 无输入框。
+    assert facts["formalInputs"] == ["hpoFormalImgsz", "hpoFormalBatch",
+                                     "hpoFormalEpochs", "hpoFormalConfirm"]
 
 
 def test_draft_summary_shows_real_data_count_and_budget():
     facts = _run("layout_and_defaults")
-    assert facts["draftDefaults"]["budget"] == "10"
-    assert facts["draftDefaults"]["epochs"] == "30"
+    assert facts["draftDefaults"]["budget"] == "5"
+    assert facts["draftDefaults"]["epochs"] == "25"
     assert facts["draftDefaults"]["seed"] == "42"
     # 绑定只来自受控列表；选择值是安全 model_id，主界面只给名称，不给任何物理路径
     assert facts["draftDefaults"]["modelValue"] == MODEL_ID_MANAGED
@@ -696,7 +715,7 @@ def test_draft_summary_shows_real_data_count_and_budget():
     assert "230" in summary           # train+val，绝不出现 329
     assert "329" not in summary
     assert "设备 0" in summary        # 服务端给出的设备默认
-    assert "试验次数 10" in summary
+    assert "试验次数 5" in summary
     assert "sha256:" not in summary   # 内部身份不进主摘要
     assert "E:/project" not in summary
 
@@ -868,18 +887,20 @@ def test_linked_runs_separate_states_results_and_actions():
     assert "最终结果 mAP50" not in running["text"]
     assert "mAP50=0.1200" in running["text"]
     assert {b["label"]: b["disabled"] for b in running["buttons"]} == {
-        "查看监控": False, "查看结果": False, "打开结果文件夹": True}
+        "查看监控": False, "查看结果": False, "打开结果文件夹": True,
+        "停止训练": False, "刷新": False}
     # 已完成：最终指标来自该 run；监控已结束而不是假跳转；结果入口可定位
     assert "最终结果 mAP50=0.7100" in completed["text"]
     assert "mAP50-95=0.4400" in completed["text"]
     assert {b["label"]: b["disabled"] for b in completed["buttons"]} == {
         "监控已结束": True, "查看结果": False, "打开结果文件夹": False,
-        "下载最终 best.pt": False}
+        "下载最终 best.pt": False, "刷新": False}
     # 未知终态：诚实呈现，不伪造记录；没有权威详情身份就不给结果入口并说明原因
     assert "未找到该运行的终态事实" in legacy["text"]
     assert "实验详情：未在实验索引中找到对应记录" in legacy["text"]
     assert {b["label"]: b["disabled"] for b in legacy["buttons"]} == {
-        "监控已结束": True, "查看结果": True, "打开结果文件夹": True}
+        "监控已结束": True, "查看结果": True, "打开结果文件夹": True,
+        "刷新": False}
 
 
 # ── 修复 1：正式训练“查看结果”必须用权威实验详情身份 ─────────────────
@@ -949,7 +970,8 @@ def test_illegal_runtime_identity_disables_both_entries_without_calling_either()
     # 没有可用的运行身份 → “查看监控”禁用；没有详情身份 → “查看结果”禁用。
     # 结果目录只由受控 detect/trainN 的正式来源事实决定，与索引身份无关，因此可开。
     assert {b["label"]: b["disabled"] for b in terminal["buttons"]} == {
-        "监控已结束": True, "查看结果": True, "打开结果文件夹": False}
+        "监控已结束": True, "查看结果": True, "打开结果文件夹": False,
+        "刷新": False}
     assert terminal["monitored"] is None      # locateTrainingRun 从未被调用
     assert terminal["clicked"] is None        # showExperimentDetail 从未被调用
     # 身份行如实说明：运行身份缺失、历史 ID 只作展示、详情不可用及原因
@@ -1128,13 +1150,18 @@ def test_evaluation_mode_defaults_to_comprehensive_and_enters_the_payload():
     assert "search_space" not in body
 
 
-def test_formal_training_submits_the_study_conditions_not_client_values():
+def test_formal_training_submits_the_confirmed_conditions():
     facts = _run("evaluation_mode_and_locked_formal")
     assert facts["formalBody"] == {
         "trial_id": facts["formalBody"]["trial_id"],
-        "training_config": {"epochs": 7, "batch": 4, "imgsz": 96, "device": "0"},
+        "training_config": {"epochs": 7, "batch": 8, "imgsz": 128,
+                            "device": "0", "model_id": facts["formalBody"]
+                            ["training_config"]["model_id"]},
     }
-    # batch/imgsz/device 直接来自当前研究的权威执行条件投影
+    # 受控模型标识只能是安全 model_id；device 仍来自研究的权威执行条件
+    assert str(facts["formalBody"]["training_config"]["model_id"]).startswith(
+        "sha256:")
+    assert facts["formalBody"]["training_config"]["device"] == "0"
     assert "已接受" in facts["formalStatus"]
     assert "epoch=7" in facts["formalStatus"]
 
@@ -1457,6 +1484,47 @@ def test_formal_folder_open_failure_uses_the_visible_operation_error_area():
     assert "已打开" in after["otherRowText"]
 
 
+def test_formal_stop_is_bound_to_that_run_and_deduplicated_while_pending():
+    facts = _run("formal_stop_run_bound")
+    assert facts["initialStop"] is True
+    assert facts["stopRunId"] == facts["expectedRunId"]
+    assert facts["requestsWhilePending"] == 1           # 请求在飞时重复点击不再发
+    assert any("正在停止" in label for label in facts["pendingLabels"])
+
+
+def test_formal_stop_shows_cancelled_only_after_the_server_terminal_state():
+    facts = _run("formal_stop_run_bound")
+    assert "已取消（服务端终态确认）" in facts["text"]
+    # 该运行进入终态后，完成记录不再提供停止按钮
+    assert facts["stopAfterTerminal"] is False
+
+
+def test_formal_stop_failure_keeps_the_stop_and_refresh_entries():
+    facts = _run("formal_stop_failure_keeps_retry")
+    assert "停止失败：RUN_ID_MISMATCH" in facts["text"]
+    assert facts["stopVisible"] is True
+    assert facts["refreshVisible"] is True
+
+
+def test_formal_training_requires_explicit_condition_confirmation():
+    facts = _run("formal_confirmation_required")
+    assert facts["queued"] is False
+    assert "正式训练确认" in facts["statusText"]
+
+
+def test_hpo_and_llm_training_ratios_are_independent_defaults():
+    facts = _run("llm_ratio_independent")
+    assert facts["initial"] == {"hpo": "50", "llm": "100"}
+    assert facts["afterLlm"] == {"hpo": "80", "llm": "37"}
+    assert facts["afterHpo"] == {"hpo": "80", "llm": "37"}
+
+
+def test_llm_tuning_requires_explicit_condition_confirmation(tmp_path):
+    facts = _run_page("llm_condition_required", tmp_path)
+    assert facts["queued"] is False
+    assert "确认" in facts["status"]
+
+
 def test_stale_formal_folder_reply_never_rewrites_the_current_study():
     facts = _run("formal_folder_open")
     assert facts["pendingForA"] >= 1
@@ -1484,7 +1552,7 @@ def test_collapsed_draft_still_receives_the_server_defaults_and_gpu():
     assert collapsed["imgsz"] == "640"
     assert collapsed["batch"] == "16"
     # 主区直接显示的控件不受影响
-    assert collapsed["budget"] == "10" and collapsed["epochs"] == "30"
+    assert collapsed["budget"] == "5" and collapsed["epochs"] == "25"
     assert collapsed["snapshot"] and collapsed["model"]
     assert collapsed["createDisabled"] is False
 

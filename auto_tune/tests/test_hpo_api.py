@@ -244,7 +244,7 @@ def test_create_201_and_read_only_status_fields(stack):
     status = stack.client.get(f"/api/hpo/studies/{study_id}").json()
     assert status["study_id"] == study_id
     assert status["execution_status"] == "READY"
-    assert status["budget"] == 10
+    assert status["budget"] == 5
     assert status["terminal_count"] == 0
     assert status["success_count"] == 0
     assert status["control_active"] is False
@@ -640,7 +640,7 @@ def test_best_config_requires_success_and_returns_rank_first(stack):
     assert payload["value"] == 0.9
     assert set(payload["search"]) == {
         "optimizer", "lr0", "lrf", "momentum", "weight_decay", "warmup_epochs"}
-    assert payload["fixed"]["epochs"] == 30
+    assert payload["fixed"]["epochs"] == 25
     assert payload["fixed"]["batch"] == 16
     assert payload["fixed"]["imgsz"] == 640
 

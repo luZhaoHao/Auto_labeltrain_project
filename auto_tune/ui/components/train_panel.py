@@ -13,8 +13,14 @@ def get_training_report(log_dir: str = "log") -> dict | None:
     if not reports:
         return None
     latest = max(reports, key=os.path.getmtime)
-    with open(latest, encoding="utf-8") as f:
-        return json.load(f)
+    try:
+        with open(latest, encoding="utf-8") as f:
+            report = json.load(f)
+    except (OSError, ValueError):
+        # A damaged report must never take the whole SPA down; it is surfaced
+        # as "no readable report", never as a successful analysis.
+        return None
+    return report if isinstance(report, dict) else None
 
 
 def get_project_info(log_dir: str = "log") -> dict:

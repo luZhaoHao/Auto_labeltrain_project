@@ -135,7 +135,7 @@ def test_browse_error_response_has_no_stacktrace(tmp_path, monkeypatch):
 
 # ── Task 5b: the container's controlled browse roots ────────────────────────
 
-CONTAINER_ROOTS = "/data/datasets;/opt/auto-tune/detect"
+CONTAINER_ROOTS = "/data/datasets;/opt/auto-tune/detect;/data/home"
 
 
 def _posix(path) -> str:

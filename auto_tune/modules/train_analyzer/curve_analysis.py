@@ -151,35 +151,59 @@ def analyze_metric_curves(results: dict, config: dict) -> dict:
     return analysis
 
 
+def early_stopping_for_run(run_data: dict, config: dict) -> dict:
+    """Adapt a parsed run without losing its metrics or planned budget."""
+    results = dict(run_data.get("results") or {})
+    results["args"] = run_data.get("args") or {}
+    return detect_early_stopping(results, config)
+
+
 def detect_early_stopping(results: dict, config: dict) -> dict:
     """Analyze if early stopping was appropriate.
 
     Returns:
         dict with:
-            stopped_early: bool
+            stopped_early: bool or None when the budget/count is unavailable
             was_improving: bool (was the metric still trending up at stop?)
             improvement_potential: str ("high"|"low"|"none")
             recommended_epochs: int or None
     """
     columns = results.get("columns", {})
-    total_epochs = results.get("total_epochs", 0)
+    def epoch_count(value, *, allow_zero=False):
+        if (isinstance(value, bool) or not isinstance(value, (int, float))
+                or not np.isfinite(value) or value != int(value)
+                or value < (0 if allow_zero else 1)):
+            return None
+        return int(value)
+
+    total_epochs = epoch_count(results.get("total_epochs"), allow_zero=True)
     map_col = columns.get("metrics/mAP50(B)", [])
-    valid_map = [(i, v) for i, v in enumerate(map_col) if v is not None]
+    valid_map = [(i, v) for i, v in enumerate(map_col)
+                 if isinstance(v, (int, float)) and np.isfinite(v)]
     args = results.get("args", {})
-    planned_epochs = args.get("epochs", 100) if isinstance(args, dict) else 100
+    planned_epochs = epoch_count(args.get("epochs")) if isinstance(args, dict) else None
     patience = args.get("patience", 15) if isinstance(args, dict) else 15
+    patience = epoch_count(patience, allow_zero=True)
+    if patience is None:
+        patience = 15
+    counts = {"planned_epochs": planned_epochs, "actual_epochs": total_epochs}
+    if planned_epochs is None or total_epochs is None or total_epochs == 0:
+        return {"stopped_early": None, "was_improving": False,
+                "improvement_potential": "unknown", "recommended_epochs": None,
+                **counts}
     stopped_early = total_epochs < planned_epochs
 
     if len(valid_map) < 5:
         return {"stopped_early": stopped_early, "was_improving": False,
                 "improvement_potential": "unknown", "recommended_epochs": None,
-                "planned_epochs": planned_epochs, "actual_epochs": total_epochs}
+                **counts}
 
     # Check slope in last 10 epochs
     last_vals = [v for _, v in valid_map[-10:]]
     if len(last_vals) < 3:
         return {"stopped_early": False, "was_improving": False,
-                "improvement_potential": "unknown", "recommended_epochs": None}
+                "improvement_potential": "unknown", "recommended_epochs": None,
+                **counts}
 
     xs = np.arange(len(last_vals))
     slope = np.polyfit(xs, last_vals, 1)[0]
@@ -188,7 +212,7 @@ def detect_early_stopping(results: dict, config: dict) -> dict:
     if not stopped_early:
         return {"stopped_early": False, "was_improving": was_improving,
                 "improvement_potential": "low" if was_improving else "none",
-                "recommended_epochs": total_epochs}
+                "recommended_epochs": total_epochs, **counts}
 
     if was_improving:
         potential = "high"

@@ -1,0 +1,88 @@
+# Auto-Tune Studio — prebuilt delivery template for the accepted 5090 image.
+#
+# This file runs the *prebuilt* delivery image; it never builds. The image must
+# already be loaded on the host (`docker load`), and the tag names one exact
+# delivery version. Load the separately delivered site-repairs-20261201 tar
+# first. This generic template starts manually; an existing deployment retains
+# its accepted override, restart policy, resource limits and credential volume.
+#
+#   export AUTO_TUNE_DATA_DIR=/srv/auto-tune/acceptance
+#   export AUTO_TUNE_DATASETS_DIR=/srv/datasets        # mounted read-only below
+#   export AUTO_TUNE_HOME_DIR=/home                    # optional; defaults to /home
+#   docker compose -f compose.delivery.yaml up -d
+#   curl http://127.0.0.1:8000/healthz
+#
+# AUTO_TUNE_DATA_DIR and AUTO_TUNE_DATASETS_DIR are required. They are
+# deliberately not defaulted: the delivery must never assume a customer
+# directory or silently write next to the checked-out source.
+# AUTO_TUNE_DATA_DIR is the acceptance directory where the Studio writes its
+# configuration, logs, SQLite index, training runs and controlled weights;
+# AUTO_TUNE_DATASETS_DIR is the customer dataset share, which is an input and is
+# mounted read-only. AUTO_TUNE_HOME_DIR is the server home range the operator
+# may browse for datasets and external training results; it defaults to the
+# server's own /home and is always mounted read-only at /data/home (never over
+# the image's /home, which holds the runtime account's home).
+#
+# Both host paths must already exist. The engine creates a missing bind source
+# itself (empty and root-owned), so a mistyped dataset path looks like an empty
+# dataset rather than failing here; verify the two paths before starting.
+#
+# Startup is manual (`restart: "no"`) until the idle/resource comparison is
+# accepted. Do not switch to an automatic restart policy before that acceptance.
+#
+# API keys typed into the settings page are persisted to the `secrets` named
+# volume, exactly as in the development file: it survives a container restart,
+# a recreation and an image update, and `docker compose down` keeps it.
+
+services:
+  studio:
+    image: auto-tune:site-repairs-20261201
+    # The delivery host loads the image from the offline tar. Never reach a
+    # registry: an image that is not loaded is a clear start-up error instead of
+    # a network timeout (the target hosts do not reach Docker Hub directly).
+    pull_policy: never
+    container_name: auto-tune-studio
+    restart: "no"
+    # The Engine's default /dev/shm is 64 MiB: the multi-worker training
+    # DataLoader dies with a bus error well below 1 GiB.
+    shm_size: 1gb
+    ports:
+      - "127.0.0.1:${AUTO_TUNE_PORT:-8000}:8000"
+    environment:
+      AUTO_TUNE_HOST: "0.0.0.0"
+      AUTO_TUNE_PORT: "8000"
+      AUTO_TUNE_CONFIG_PATH: "/data/config/config.yaml"
+      AUTO_TUNE_APP_ROOT: "/opt/auto-tune"
+      AUTO_TUNE_DATASETS_DIR: "/data/datasets"
+      AUTO_TUNE_CREDENTIALS_PATH: "/data/secrets/credentials.json"
+      AUTO_TUNE_INPUT_ALLOWED_ROOTS: "/data/datasets;/opt/auto-tune/detect;/data/home"
+      # Display-only correspondence between the container path and the server
+      # path. It grants nothing: the product shows the server location next to
+      # the container location so an operator can copy it.
+      AUTO_TUNE_PATH_MAPPINGS: "/data/datasets=${AUTO_TUNE_DATASETS_DIR:?AUTO_TUNE_DATASETS_DIR is required};/opt/auto-tune/detect=${AUTO_TUNE_DATA_DIR:?AUTO_TUNE_DATA_DIR is required}/detect;/data/home=${AUTO_TUNE_HOME_DIR:-/home};/opt/auto-tune/log=${AUTO_TUNE_DATA_DIR:?AUTO_TUNE_DATA_DIR is required}/log"
+    volumes:
+      - "${AUTO_TUNE_DATA_DIR:?AUTO_TUNE_DATA_DIR is required}/config:/data/config"
+      - "${AUTO_TUNE_DATA_DIR:?AUTO_TUNE_DATA_DIR is required}/log:/opt/auto-tune/log"
+      - "${AUTO_TUNE_DATA_DIR:?AUTO_TUNE_DATA_DIR is required}/detect:/opt/auto-tune/detect"
+      - "${AUTO_TUNE_DATA_DIR:?AUTO_TUNE_DATA_DIR is required}/runs:/opt/auto-tune/runs"
+      - "${AUTO_TUNE_DATA_DIR:?AUTO_TUNE_DATA_DIR is required}/models/weights:/opt/auto-tune/models/weights"
+      # The dataset share is an input: read-only at the container boundary as
+      # well as in the product (snapshots are copied into AUTO_TUNE_DATA_DIR).
+      - "${AUTO_TUNE_DATASETS_DIR:?AUTO_TUNE_DATASETS_DIR is required}:/data/datasets:ro"
+      # The server home range is also an input. It is mounted at /data/home and
+      # never at /home, so the image's own /home/studio (the runtime account's
+      # HOME) is not hidden by a read-only mount.
+      - "${AUTO_TUNE_HOME_DIR:-/home}:/data/home:ro"
+      - "secrets:/data/secrets"
+    deploy:
+      resources:
+        reservations:
+          devices:
+            - driver: nvidia
+              count: all
+              capabilities: [gpu]
+
+volumes:
+  # Operator credentials, created and owned by the runtime user inside the
+  # image. Kept by `docker compose down`, removed only by `down -v`.
+  secrets:

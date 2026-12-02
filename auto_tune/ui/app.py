@@ -9,6 +9,7 @@ Provides three major pages:
 import json
 import os
 import re
+import stat
 import time
 import secrets
 import asyncio
@@ -47,12 +48,14 @@ from auto_tune.modules.security.endpoint_policy import (
 )
 from auto_tune.modules.security.redaction import safe_provider_error
 from auto_tune.delivery.runtime import (
+    CONTAINER_HOME_ROOT,
     DEFAULT_HOST,
     DEFAULT_PORT,
     PACKAGE_CONFIG_PATH,
     configure_platform_event_loop,
     resolve_config_path,
     resolve_input_allowed_roots,
+    resolve_path_mappings,
     resolve_server_bind,
 )
 
@@ -77,6 +80,17 @@ from auto_tune.modules.agent_engine.training_log import (
     classify_training_line,
 )
 from auto_tune.modules.agent_engine.decision_agent import generate_suggestion
+from auto_tune.modules.dataset_classes import (
+    DatasetClassError,
+    resolve_dataset_class_source,
+)
+from auto_tune.modules.training_defaults import (
+    DEFAULT_BATCH,
+    DEFAULT_EPOCHS,
+    DEFAULT_HPO_IMGSZ,
+    DEFAULT_IMGSZ,
+    DEFAULT_MODEL,
+)
 from auto_tune.modules.dataset_snapshot import (
     SnapshotConflictError,
     SnapshotError,
@@ -158,10 +172,15 @@ def _finalize_and_build_event(
 ) -> dict:
     """Finalize a finished training and build the unified SSE completion event."""
     finished_at = datetime.datetime.now(datetime.timezone.utc).isoformat().replace("+00:00", "Z")
-    training_status = "completed" if returncode == 0 else "failed"
+    was_cancelled = cancelled or (
+        returncode != 0 and _running_training.get("status") == "aborted"
+    )
+    training_status = "cancelled" if was_cancelled else (
+        "completed" if returncode == 0 else "failed"
+    )
     training_error = None
-    if returncode != 0:
-        if cancelled or _running_training.get("status") == "aborted":
+    if training_status != "completed":
+        if was_cancelled:
             error_type, message = "user_cancelled", "训练被用户取消"
         else:
             error_type, message = "training_process_failed", f"训练进程退出码 {returncode}"
@@ -184,6 +203,13 @@ def _finalize_and_build_event(
         runtime_run_id=runtime_run_id,
         local_index_service=local_index_service,
     )
+    if result["status"] == "cancelled":
+        return {
+            "status": "cancelled",
+            "level": "info",
+            "message": "训练已取消",
+            "result": result,
+        }
     if result["status"] == "completed" and result["analysis_status"] == "failed":
         return {
             "status": "done",
@@ -728,7 +754,7 @@ def _default_endpoint_for(purpose: str) -> str:
 
 
 def _default_model_for(purpose: str) -> str:
-    return "deepseek-flash" if purpose == "text" else "qwen-vl-plus"
+    return "deepseek-flash" if purpose == "text" else "qwen3-vl-plus"
 
 
 def _read_config_file() -> dict:
@@ -997,6 +1023,219 @@ def _list_dataset_index(service) -> list:
         return []
 
 
+def _normalised_fs_path(value) -> str:
+    if not value:
+        return ""
+    try:
+        return os.path.normcase(os.path.realpath(os.path.expanduser(str(value))))
+    except (OSError, ValueError):
+        return ""
+
+
+def _path_within(path, root) -> bool:
+    """Whether ``path`` is ``root`` or strictly inside it (case-aware)."""
+    candidate = _normalised_fs_path(path)
+    parent = _normalised_fs_path(root)
+    if not candidate or not parent:
+        return False
+    try:
+        return os.path.commonpath([candidate, parent]) == parent
+    except ValueError:
+        return False
+
+
+def _dataset_allowed_roots() -> tuple:
+    try:
+        roots = resolve_input_allowed_roots()
+    except ValueError:
+        return ()
+    return tuple(roots or ())
+
+
+def _path_mappings() -> dict:
+    """Display-only container -> server path pairs; empty on a desktop."""
+    try:
+        return dict(resolve_path_mappings() or {})
+    except ValueError:
+        return {}
+
+
+def _normalised_container_path(value) -> str:
+    import posixpath
+
+    text = str(value or "").replace("\\", "/")
+    return posixpath.normpath(text) if text else ""
+
+
+def _server_location(container_path, mappings: dict | None = None) -> str | None:
+    """The server path for a container path, using the declared mapping.
+
+    Display only: the value is never used for a filesystem call. No mapping
+    (desktop, bare ``docker run``) or a path outside every declared root yields
+    ``None`` instead of a guessed path.
+    """
+    pairs = _path_mappings() if mappings is None else mappings
+    candidate = _normalised_container_path(container_path)
+    if not candidate or not pairs:
+        return None
+    for container in sorted(pairs, key=len, reverse=True):
+        root = _normalised_container_path(container)
+        if candidate == root or candidate.startswith(root + "/"):
+            relative = candidate[len(root):].lstrip("/")
+            base = str(pairs[container]).rstrip("/\\")
+            if not relative:
+                return base
+            separator = "\\" if ("\\" in base and "/" not in base) else "/"
+            return base + separator + relative
+    return None
+
+
+def _location_projection(container_path, mappings: dict | None = None) -> dict | None:
+    """Container/server pair for a stored path, or ``None`` when unregistered."""
+    if not container_path:
+        return None
+    pairs = _path_mappings() if mappings is None else mappings
+    projection = {
+        "container_path": str(container_path),
+        "server_path": _server_location(container_path, pairs),
+    }
+    return projection
+
+
+def _container_dataset_root(roots: tuple):
+    """The dataset root the container declares, or ``None`` on a desktop host.
+
+    Only the controlled environment value is considered, and only when it is
+    one of the delivered browse roots. A Windows desktop has no such variable,
+    so its picker keeps the existing drive/root behaviour.
+    """
+    raw = os.environ.get("AUTO_TUNE_DATASETS_DIR")
+    if not raw or not roots:
+        return None
+    root = os.path.realpath(os.path.expanduser(os.path.expandvars(raw.strip())))
+    if not any(_path_within(root, allowed) for allowed in roots):
+        return None
+    return root
+
+
+def _container_home_root(roots: tuple):
+    """The mounted server-home root, only when it is a declared browse root.
+
+    The dataset picker starts here so the operator can walk down to the real
+    dataset instead of being confined to ``/data/datasets``. No permission is
+    widened: the root must already be in the resolved allowed-roots tuple.
+    """
+    if not roots:
+        return None
+    root = os.path.realpath(CONTAINER_HOME_ROOT)
+    if not os.path.isdir(root):
+        return None
+    if not any(_path_within(root, allowed) for allowed in roots):
+        return None
+    return root
+
+
+def _dataset_quick_picks(dataset_index, roots: tuple, container_root) -> list:
+    """Registered datasets projected for the dataset page shortcut.
+
+    The browser may only offer a path it is allowed to analyze. A registered
+    path outside that boundary (for example an old Windows path carried into a
+    Linux container) is never printed or filled; the entry stays visible with a
+    stable reason so the operator knows the registration is stale.
+    """
+    picks = []
+    for record in list(dataset_index or [])[:50]:
+        if not isinstance(record, dict):
+            continue
+        raw_path = record.get("canonical_path") or ""
+        path = None
+        available = False
+        reason = None
+        if not raw_path:
+            reason = "DATASET_PATH_UNAVAILABLE"
+        else:
+            # In the container a registered dataset may live on the dataset
+            # share or anywhere in the mounted server-home range; both are
+            # declared browse roots. Only a path outside every declared root is
+            # marked stale.
+            inside = (
+                (_path_within(raw_path, container_root)
+                 or any(_path_within(raw_path, allowed) for allowed in roots))
+                if container_root is not None
+                else (not roots or any(_path_within(raw_path, allowed)
+                                       for allowed in roots))
+            )
+            if not inside:
+                reason = ("DATASET_PATH_OUTSIDE_DATASET_ROOT"
+                          if container_root is not None
+                          else "DATASET_PATH_NOT_ALLOWED")
+            else:
+                available = os.path.isdir(raw_path)
+                path = raw_path if available else None
+                if not available:
+                    reason = "DATASET_PATH_MISSING"
+        picks.append({
+            "dataset_id": record.get("dataset_id"),
+            "display_name": record.get("display_name") or "—",
+            "validation_status": record.get("validation_status") or "unverified",
+            "path": path,
+            "available": available,
+            "reason_code": reason,
+        })
+    return picks
+
+
+def _current_dataset_summary(latest_dataset, roots: tuple, container_root):
+    """The current dataset with its train/val counts, when one is registered."""
+    if not latest_dataset:
+        return None
+    raw_path = latest_dataset.get("source_dataset_path") or latest_dataset.get("dataset_path")
+    path = None
+    reason = None
+    if raw_path:
+        if container_root is not None:
+            allowed = (_path_within(raw_path, container_root)
+                       or any(_path_within(raw_path, item) for item in roots))
+        else:
+            allowed = not roots or any(_path_within(raw_path, item) for item in roots)
+        if not allowed:
+            reason = "DATASET_PATH_OUTSIDE_DATASET_ROOT"
+        elif not os.path.isdir(raw_path):
+            reason = "DATASET_PATH_MISSING"
+        else:
+            path = raw_path
+    return {
+        "display_name": os.path.basename(str(raw_path).rstrip("/\\")) if raw_path else "—",
+        "path": path,
+        "reason_code": reason,
+        "train_count": latest_dataset.get("train_count"),
+        "val_count": latest_dataset.get("val_count"),
+        "snapshot_valid": latest_dataset.get("snapshot_valid"),
+        "has_snapshot": bool(latest_dataset.get("snapshot_id")),
+    }
+
+
+def _read_training_analysis_snapshot() -> dict | None:
+    """Read-only restore of the last explicit manual training analysis.
+
+    The pointer is a self-contained projection written by the analyze endpoint;
+    restoring it never re-calls an API or re-runs training. A deleted report
+    makes the snapshot unavailable instead of fabricating a result.
+    """
+    path = Path("log") / "latest_training_analysis.json"
+    try:
+        payload = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    if not isinstance(payload, dict):
+        return None
+    report_path = payload.get("report_path")
+    if not isinstance(report_path, str) or not os.path.isfile(report_path):
+        return None
+    payload["is_reference"] = True
+    return payload
+
+
 def _load_data():
     cache_key = "load_data"
     cached = _cached(cache_key)
@@ -1023,6 +1262,7 @@ def _load_data():
         "experiment_index_warning": view["index_warning"],
         "dataset_index": dataset_index,
         "dataset_analyzer_config": dataset_analyzer_config,
+        "latest_training_analysis": _read_training_analysis_snapshot(),
     }
     _set_cache(cache_key, result)
     return result
@@ -1154,6 +1394,106 @@ def _get_llm_analysis_display(training):
     return display or None
 
 
+def _build_training_analysis_projection(report: dict, run_name: str,
+                                        report_path: str) -> dict:
+    """Safe, run-bound projection of one manual analysis result.
+
+    Metric analysis, LLM diagnosis, structured suggestion and vision analysis
+    are reported separately so the UI never presents "metrics updated" as
+    "AI analysis succeeded". Missing/failed/disabled steps stay explicit.
+    """
+    run_data = (report.get("runs") or {}).get(run_name) or {}
+    results = run_data.get("results") or {}
+    metrics_status = "failed" if "error" in results else (
+        "ok" if results else "empty")
+
+    llm_enabled = bool((APP_CONFIG.get("llm") or {}).get("enabled", False))
+    display = _get_llm_analysis_display(report) or {}
+    llm_entry = display.get(run_name)
+    raw_llm = report.get("llm_analysis")
+    global_llm_error = (
+        raw_llm.get("error") if isinstance(raw_llm, dict) else None)
+    if not llm_enabled:
+        llm_status = "disabled"
+    elif llm_entry and (llm_entry.get("llm_diagnosis") or "").strip():
+        llm_status = "ok"
+    elif global_llm_error or (llm_entry and llm_entry.get("error")):
+        llm_status = "error"
+    else:
+        llm_status = "empty"
+    llm_diagnosis = ((llm_entry or {}).get("llm_diagnosis") or "")
+    llm_error = ((llm_entry or {}).get("error") or global_llm_error)
+
+    raw_suggestion = report.get("suggestion")
+    projected_suggestion = _project_decision(raw_suggestion)
+    if raw_suggestion is None:
+        suggestion_status = "not_run"
+    elif isinstance(projected_suggestion, dict) and projected_suggestion.get("error"):
+        suggestion_status = "error"
+    elif projected_suggestion is not None and (
+            projected_suggestion.get("hyperparameter_changes")
+            or projected_suggestion.get("action")):
+        suggestion_status = "ok"
+    else:
+        suggestion_status = "none"
+
+    vision_enabled = bool((APP_CONFIG.get("vision") or {}).get("enabled", False))
+    vision_all = report.get("vision_analysis")
+    vision_entry = (vision_all.get(run_name)
+                    if isinstance(vision_all, dict) else None)
+    vision_text = ""
+    vision_error = None
+    if isinstance(vision_entry, dict):
+        vision_error = vision_entry.get("error")
+        vision_text = vision_entry.get("analysis") or ""
+        cma = vision_entry.get("confusion_matrix_analysis")
+        if not vision_text and isinstance(cma, dict):
+            vision_text = cma.get("analysis") or ""
+    if not vision_enabled:
+        vision_status = "disabled"
+    elif vision_error:
+        vision_status = "error"
+    elif vision_text:
+        vision_status = "ok"
+    else:
+        vision_status = "empty"
+
+    args = run_data.get("args") or {}
+    return {
+        "run_name": run_name,
+        "analyzed_at": report.get("analysis_timestamp"),
+        "report_path": report_path,
+        "metrics_status": metrics_status,
+        "llm": {
+            "status": llm_status,
+            "diagnosis": llm_diagnosis,
+            "model_used": (llm_entry or {}).get("model_used"),
+            "error": llm_error,
+        },
+        "suggestion": {
+            "status": suggestion_status,
+            "diagnosis": ((projected_suggestion or {}).get("diagnosis") or ""),
+            "action": ((projected_suggestion or {}).get("rationale") or ""),
+            "hyperparameter_changes": ((projected_suggestion or {}).get(
+                "hyperparameter_changes") or {}),
+            "training_overrides": ((projected_suggestion or {}).get(
+                "training_overrides") or {}),
+            "error": ((projected_suggestion or {}).get("error")),
+        },
+        "vision": {
+            "status": vision_status,
+            "text": vision_text,
+            "error": vision_error,
+        },
+        "training_conditions": {
+            "model": os.path.basename(str(args.get("model") or "")) or None,
+            "epochs": args.get("epochs"),
+            "imgsz": args.get("imgsz"),
+            "batch": args.get("batch"),
+        },
+    }
+
+
 def _monitor_latest_projection(training, experiment_history):
     """确定性投影“最近有效训练”，供训练监控首屏渲染（P1 返修）。
 
@@ -1231,6 +1571,16 @@ def _common_context():
                 latest_dataset = ld
         except Exception:
             pass
+    roots = _dataset_allowed_roots()
+    container_dataset_root = _container_dataset_root(roots)
+    snapshot_location = None
+    if latest_dataset and latest_dataset.get("snapshot_id"):
+        try:
+            snap_dir = _resolve_published_snapshot(latest_dataset["snapshot_id"])
+            snapshot_location = _snapshot_location_payload(
+                latest_dataset["snapshot_id"], snap_dir)
+        except ValueError:
+            snapshot_location = None
     return {
         "dataset": dataset,
         "training": training,
@@ -1246,10 +1596,20 @@ def _common_context():
         "latest_suggestion": _get_latest_suggestion(tuning_history, training),
         "current_args": _get_current_args(training),
         "dataset_analyzer_config": data["dataset_analyzer_config"],
+        "latest_training_analysis": data.get("latest_training_analysis"),
         "training_config": APP_CONFIG.get("training", {}),
         "llm_analysis": _get_llm_analysis_display(training),
         "vision_analysis": training.get("vision_analysis") if training else None,
         "latest_dataset": latest_dataset,
+        "snapshot_location": snapshot_location,
+        "browse_path_mappings": _path_mappings(),
+        "dataset_quick_root": container_dataset_root,
+        "dataset_browse_start": _container_home_root(roots) or container_dataset_root,
+        "dataset_browse_home": _container_home_root(roots),
+        "dataset_quick_picks": _dataset_quick_picks(
+            data["dataset_index"], roots, container_dataset_root),
+        "dataset_quick_current": _current_dataset_summary(
+            latest_dataset, roots, container_dataset_root),
         "csrf_token": _CSRF_TOKEN,
         "ai_config": _ai_config_basic(),
     }
@@ -1442,7 +1802,7 @@ async def api_training_report_by_name(name: str = Query("")):
     try:
         from auto_tune.modules.train_analyzer.results_parser import load_training_run
         from auto_tune.modules.train_analyzer.curve_analysis import (
-            analyze_loss_curves, analyze_metric_curves, detect_early_stopping,
+            analyze_loss_curves, analyze_metric_curves, early_stopping_for_run,
         )
         from auto_tune.modules.train_analyzer.issue_detector import detect_issues
         from auto_tune.modules.train_analyzer.run_comparator import compare_runs, summarize_runs
@@ -1453,7 +1813,7 @@ async def api_training_report_by_name(name: str = Query("")):
         ta_config = APP_CONFIG.get("train_analyzer", {})
         curve_analysis = analyze_loss_curves(run_data["results"], ta_config)
         metric_analysis = analyze_metric_curves(run_data["results"], ta_config)
-        early_stop = detect_early_stopping(run_data, ta_config)
+        early_stop = early_stopping_for_run(run_data, ta_config)
         curve_analysis["early_stopping"] = early_stop
         issues = detect_issues(run_data, ta_config)
         run_data["curve_analysis"] = curve_analysis
@@ -1805,6 +2165,14 @@ async def api_experiments(
     service = _local_index_service()
     try:
         page = service.query_experiments(query)
+        try:
+            policy = _load_input_policy()
+        except InputSafetyError:
+            policy = None
+        availability = getattr(service, "artifact_availability", None)
+        if availability is not None:
+            for item in page["items"]:
+                item["artifact_availability"] = availability(item, policy)
         page["items"] = [project_outward(e) for e in page["items"]]
         return JSONResponse(page)
     except LocalIndexError as exc:
@@ -1865,6 +2233,190 @@ async def api_experiment_audit_view(run_id: str):
     except LocalIndexError as exc:
         return _local_index_error_response(exc)
     return JSONResponse(view)
+
+
+_RUN_NAME_RE = re.compile(r"^[A-Za-z0-9._-]{1,128}$")
+
+
+def _artifact_error(code: str, message: str, status: int) -> JSONResponse:
+    return JSONResponse({"error": message, "error_code": code}, status_code=status)
+
+
+def _resolve_experiment_run(run_id: str, run_name: str | None) -> JSONResponse | dict:
+    """Resolve an indexed run for artifact access, or return the error response."""
+    if run_name is not None and (
+            not isinstance(run_name, str) or not _RUN_NAME_RE.fullmatch(run_name)):
+        return _artifact_error("INVALID_RUN_NAME", "运行名称格式不合法。", 422)
+    service = _local_index_service()
+    try:
+        resolved = service.resolve_run_directory(
+            run_id, _load_input_policy(), run_name=run_name or None)
+    except LocalIndexError as exc:
+        return _local_index_error_response(exc)
+    except InputSafetyError as exc:
+        return _input_safety_error_response(exc)
+    code = resolved.get("reason_code")
+    if code == "EXPERIMENT_NOT_FOUND":
+        return _artifact_error(code, "未找到该实验记录。", 404)
+    if code == "RUN_NOT_COMPLETED":
+        return _artifact_error(code, "该运行未成功完成，没有可用的训练产物。", 409)
+    if code == "RUN_DIR_UNAVAILABLE":
+        return _artifact_error(code, "该运行的结果目录不存在或身份无法确认。", 404)
+    return resolved
+
+
+@app.get("/api/experiments/{run_id}/run-location")
+async def api_experiment_run_location(run_id: str, run_name: str | None = Query(None)):
+    """Container/server path of one verified run (identity-only, read-only)."""
+    resolved = _resolve_experiment_run(run_id, run_name)
+    if isinstance(resolved, JSONResponse):
+        return resolved
+    return JSONResponse({
+        "run_id": run_id,
+        "run_name": resolved["run_name"],
+        "container_path": resolved["path"],
+        "server_path": _server_location(resolved["path"]),
+    })
+
+
+@app.get("/api/experiments/{run_id}/run-files")
+async def api_experiment_run_files(
+    run_id: str, run_name: str | None = Query(None), path: str = Query("")):
+    """Bounded read-only listing below one verified run directory."""
+    resolved = _resolve_experiment_run(run_id, run_name)
+    if isinstance(resolved, JSONResponse):
+        return resolved
+    root = Path(resolved["path"])
+    try:
+        current = _relative_child_beneath(root, path)
+    except ValueError:
+        return _artifact_error("RUN_PATH_NOT_ALLOWED", "无法浏览该结果目录。", 400)
+    try:
+        children = sorted(current.iterdir(), key=lambda p: (not p.is_dir(), p.name))
+    except PermissionError:
+        return _artifact_error("RUN_PATH_NOT_ALLOWED", "结果目录权限不足。", 403)
+    except OSError:
+        return _artifact_error("RUN_PATH_NOT_FOUND", "结果目录不可访问。", 404)
+    entries = []
+    truncated = False
+    for child in children:
+        if len(entries) >= _SNAPSHOT_FILE_LIMIT:
+            truncated = True
+            break
+        if _is_reparse_like(child):
+            continue
+        try:
+            stat = child.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        entries.append({
+            "name": child.name,
+            "type": "dir" if child.is_dir() else "file",
+            "size": None if child.is_dir() else stat.st_size,
+            "path": child.relative_to(root).as_posix(),
+        })
+    return JSONResponse({
+        "run_id": run_id,
+        "run_name": resolved["run_name"],
+        "path": current.relative_to(root).as_posix() if current != root else "",
+        "entries": entries,
+        "truncated": truncated,
+        "location": {
+            "container_path": resolved["path"],
+            "server_path": _server_location(resolved["path"]),
+        },
+    })
+
+
+@app.get("/api/experiments/{run_id}/best-pt-status")
+async def api_experiment_best_pt_status(
+    run_id: str, run_name: str | None = Query(None)):
+    """Whether one verified run has a downloadable best.pt, without sending it."""
+    if run_name is not None and (
+            not isinstance(run_name, str) or not _RUN_NAME_RE.fullmatch(run_name)):
+        return _artifact_error("INVALID_RUN_NAME", "运行名称格式不合法。", 422)
+    service = _local_index_service()
+    try:
+        resolved = service.resolve_best_pt(
+            run_id, _load_input_policy(), run_name=run_name or None)
+    except LocalIndexError as exc:
+        return _local_index_error_response(exc)
+    except InputSafetyError as exc:
+        return _input_safety_error_response(exc)
+    available = resolved.get("reason_code") is None
+    download_url = None
+    if available:
+        download_url = "/api/experiments/" + run_id + "/best-pt"
+        if run_name:
+            download_url += "?run_name=" + run_name
+    return JSONResponse({
+        "run_id": run_id,
+        "run_name": resolved.get("run_name"),
+        "available": available,
+        "reason_code": resolved.get("reason_code"),
+        "download_url": download_url,
+    })
+
+
+@app.get("/api/experiments/{run_id}/best-pt")
+async def api_experiment_best_pt(run_id: str, run_name: str | None = Query(None)):
+    """Download the real ``weights/best.pt`` of one indexed run only.
+
+    A missing run, an unfinished/failed run, an ambiguous identity and a missing
+    file each return a stable error; no client path is ever accepted and the
+    initial training weight is never served.
+    """
+    from fastapi.responses import FileResponse
+
+    if run_name is not None and (
+            not isinstance(run_name, str) or not _RUN_NAME_RE.fullmatch(run_name)):
+        return _artifact_error("INVALID_RUN_NAME", "运行名称格式不合法。", 422)
+    service = _local_index_service()
+    try:
+        resolved = service.resolve_best_pt(
+            run_id, _load_input_policy(), run_name=run_name or None)
+    except LocalIndexError as exc:
+        return _local_index_error_response(exc)
+    except InputSafetyError as exc:
+        return _input_safety_error_response(exc)
+    code = resolved.get("reason_code")
+    if code == "EXPERIMENT_NOT_FOUND":
+        return _artifact_error(code, "未找到该实验记录。", 404)
+    if code == "RUN_NOT_COMPLETED":
+        return _artifact_error(code, "该运行未成功完成，没有可下载的 best.pt。", 409)
+    if code == "RUN_DIR_UNAVAILABLE":
+        return _artifact_error(code, "该运行的结果目录不存在或身份无法确认。", 404)
+    if code == "BEST_PT_MISSING":
+        return _artifact_error(code, "该运行没有 best.pt 文件。", 404)
+    if code == "BEST_PT_NOT_ALLOWED":
+        return _artifact_error(code, "该运行的权重路径不是安全的训练产物。", 404)
+    return FileResponse(
+        resolved["path"],
+        filename=f"{resolved.get('run_name') or 'best'}-best.pt",
+        media_type="application/octet-stream",
+    )
+
+
+def _relative_child_beneath(root: Path, relative: str) -> Path:
+    """Resolve a client relative path under ``root``, refusing links/escapes."""
+    text = str(relative or "").strip()
+    if "\x00" in text or text.startswith(("/", "\\")):
+        raise ValueError("not allowed")
+    parts = [p for p in text.replace("\\", "/").split("/") if p]
+    if any(p in (".", "..") for p in parts):
+        raise ValueError("not allowed")
+    current = root
+    for part in parts:
+        current = current / part
+        if _is_reparse_like(current):
+            raise ValueError("not allowed")
+        try:
+            current.relative_to(root)
+        except ValueError as exc:
+            raise ValueError("not allowed") from exc
+    if not current.exists() or not current.is_dir():
+        raise ValueError("not found")
+    return current
 
 
 @app.post("/api/local-index/import-legacy")
@@ -2279,14 +2831,33 @@ async def start_tuning(request: Request):
     if auto_analyze and max_retries > 1 and not auto_loop:
         auto_loop = True
     eval_mode = body.get("eval_mode", "comprehensive")
+    train_ratio_percent = body.get("train_ratio_percent", 100)
+    if (isinstance(train_ratio_percent, bool)
+            or type(train_ratio_percent) is not int
+            or not (10 <= train_ratio_percent <= 100)):
+        return JSONResponse(
+            {"error": "训练数据比例必须是 10..100 的整数",
+             "error_code": "INVALID_TRAIN_RATIO",
+             "field": "train_ratio_percent"},
+            status_code=422,
+        )
 
-    # 大模型调优必须继承参考运行 args.yaml 中已经使用的权重：不接受任何客户端
-    # 权重覆盖（哪怕会被静默忽略），也绝不因此用新权重训练却沿用旧基线。
-    # 该判断先于参考运行解析，避免把一个被拒绝的请求先暴露成参考运行错误。
-    if "model_id" in body or "model" in body:
+    # 初始权重只能来自受控权重库的 model_id（服务端解析真实文件），任何原始
+    # `model`/路径字段一律拒绝。该判断先于参考运行解析，避免把一个被拒绝的请求
+    # 先暴露成参考运行错误。
+    if "model" in body:
         return JSONResponse(
             {"error_code": "LLM_MODEL_OVERRIDE_FORBIDDEN",
-             "error": "大模型调优必须继承参考运行的初始权重。"},
+             "error": "大模型调优的初始权重必须从受控权重库选择（请提交 model_id）。"},
+            status_code=422,
+        )
+    raw_model_id = body.get("model_id")
+    if raw_model_id is not None and (
+            not isinstance(raw_model_id, str)
+            or not re.fullmatch(r"sha256:[0-9a-f]{64}", raw_model_id)):
+        return JSONResponse(
+            {"error_code": "MODEL_ID_INVALID",
+             "error": "初始权重标识不合法，请从受控权重库重新选择。"},
             status_code=422,
         )
 
@@ -2328,6 +2899,90 @@ async def start_tuning(request: Request):
             "error": "无参考训练，dry-run 计划不可执行",
         }
 
+    # 本次训练条件（模型/尺寸/batch）必须在启动前确认，参考运行的真实原值仍
+    # 单独保留；确认值会进入决策上下文并在整轮任务中冻结。
+    training_conditions = None
+    requested_imgsz = body.get("imgsz")
+    requested_batch = body.get("batch")
+    if requested_imgsz is not None and (
+            isinstance(requested_imgsz, bool) or type(requested_imgsz) is not int
+            or not (32 <= requested_imgsz <= 2048) or requested_imgsz % 32):
+        return JSONResponse(
+            {"error": "图像尺寸必须是 32..2048 的 32 整数倍",
+             "error_code": "INVALID_TRAINING_CONDITION", "field": "imgsz"},
+            status_code=422)
+    if requested_batch is not None and (
+            isinstance(requested_batch, bool) or type(requested_batch) is not int
+            or not (1 <= requested_batch <= 256)):
+        return JSONResponse(
+            {"error": "Batch 必须是 1..256 的整数",
+             "error_code": "INVALID_TRAINING_CONDITION", "field": "batch"},
+            status_code=422)
+    if raw_model_id is not None or requested_imgsz is not None \
+            or requested_batch is not None:
+        if not reference_run:
+            return JSONResponse(
+                {"error": "确认训练条件前必须先解析参考训练",
+                 "error_code": "REFERENCE_RUN_INVALID"},
+                status_code=400)
+        from auto_tune.modules.agent_engine.executor import read_args_yaml
+        try:
+            reference_args = read_args_yaml(os.path.join(detect_dir, reference_run))
+        except Exception:
+            return JSONResponse(
+                {"error": "参考训练参数无法读取，未启动调优",
+                 "error_code": "REFERENCE_RUN_INVALID"},
+                status_code=400)
+        reference_imgsz = reference_args.get("imgsz")
+        if isinstance(reference_imgsz, (list, tuple)):
+            reference_imgsz = reference_imgsz[0] if reference_imgsz else None
+        reference_batch = reference_args.get("batch")
+        reference_model = os.path.basename(
+            str(reference_args.get("model") or "")) or None
+
+        model_path = None
+        model_id = None
+        model_name = None
+        if raw_model_id is not None:
+            try:
+                record = _MODEL_STORE.resolve_record(raw_model_id)
+            except ModelStoreError as exc:
+                return JSONResponse(
+                    {"error_code": exc.code, "error": exc.message},
+                    status_code=exc.status_code)
+            model_id = record.model_id
+            model_name = record.name
+            model_path = str(record.path)
+
+        effective_imgsz = (requested_imgsz if requested_imgsz is not None
+                           else reference_imgsz)
+        effective_batch = (requested_batch if requested_batch is not None
+                           else reference_batch)
+        differences = {}
+        if model_name is not None and reference_model is not None \
+                and model_name != reference_model:
+            differences["model"] = {"reference": reference_model,
+                                    "confirmed": model_name}
+        if effective_imgsz is not None and reference_imgsz is not None \
+                and effective_imgsz != reference_imgsz:
+            differences["imgsz"] = {"reference": reference_imgsz,
+                                    "confirmed": effective_imgsz}
+        if effective_batch is not None and reference_batch is not None \
+                and effective_batch != reference_batch:
+            differences["batch"] = {"reference": reference_batch,
+                                    "confirmed": effective_batch}
+        training_conditions = {
+            "model": model_path,
+            "model_id": model_id,
+            "model_name": model_name or reference_model,
+            "imgsz": effective_imgsz,
+            "batch": effective_batch,
+            "reference": {"model": reference_model,
+                          "imgsz": reference_imgsz,
+                          "batch": reference_batch},
+            "differences": differences,
+        }
+
     # A second active tuning run is rejected for every mode (legacy behavior).
     if _RUN_MANAGER.active_tuning() is not None:
         return JSONResponse(
@@ -2354,6 +3009,40 @@ async def start_tuning(request: Request):
         reservation_token, _busy = _reserve_or_busy("tuning", run_state.run_id)
         if _busy is not None:
             return _busy
+
+    # LLM exploration subset: frozen once per task from the reference snapshot's
+    # train split, full validation split, no source snapshot mutation. 100% keeps
+    # the original full-train behavior.
+    train_data_yaml = None
+    train_subset_summary = None
+    train_subset_binding = None
+    if reference_dataset is not None and train_ratio_percent < 100:
+        try:
+            from auto_tune.modules.hpo.subset import build_train_subset
+            snap_dir = Path(reference_dataset.data_yaml_path).parent
+            snapshot = validate_dataset_snapshot(snap_dir)
+            binding = build_train_subset(
+                snapshot, train_ratio_percent, 42,
+                subset_root=Path("log") / "llm_subsets",
+                study_id=run_state.run_id.replace(":", "_"),
+            )
+        except (SnapshotError, HpoError, OSError) as exc:
+            _release_reservation(reservation_token)
+            code = getattr(exc, "code", None) or getattr(
+                exc, "error_code", "TRAIN_SUBSET_FAILED")
+            return JSONResponse(
+                {"error": str(exc), "error_code": code,
+                 "field": "train_ratio_percent"},
+                status_code=422)
+        train_data_yaml = binding.data_yaml_path
+        train_subset_binding = binding
+        train_subset_summary = {
+            "ratio_percent": binding.ratio_percent,
+            "selected_count": binding.selected_count,
+            "train_total": binding.train_total,
+            "class_count": binding.class_count,
+            "subset_id": binding.subset_id,
+        }
     _tuning_status_file = os.path.join("log", "tuning_running.json")
     try:
         _persist_run_state(_tuning_status_file, run_state)
@@ -2384,6 +3073,11 @@ async def start_tuning(request: Request):
             runtime_run_id=run_state.run_id,
             local_index_service=_local_index_service(),
             reference_dataset=reference_dataset,
+            train_data_yaml=str(train_data_yaml) if train_data_yaml else None,
+            train_ratio_percent=train_ratio_percent,
+            train_subset_summary=train_subset_summary,
+            train_subset_binding=train_subset_binding,
+            training_conditions=training_conditions,
         )
 
     # Create + register + start the background controller. SSE is only a
@@ -2410,6 +3104,8 @@ async def start_tuning(request: Request):
             "phase": "preparing",
             "executable": True,
             "reference_dataset": _reference_dataset_public(reference_dataset),
+            "train_ratio_percent": train_ratio_percent,
+            "train_subset": train_subset_summary,
         })
     elif reference_dataset_error is not None:
         broker.publish({
@@ -2492,16 +3188,59 @@ async def stop_tuning():
 
 
 @app.post("/api/training/stop")
-async def stop_first_training():
+async def stop_first_training(request: Request):
     """Stop the active ordinary training run.
 
     Only ``starting``/``running`` runs can be stopped. The controller marks
     ``stopping``, terminates the subprocess, waits for it to exit, then the
     controller persists ``cancelled/terminal``. A failed termination or
     timeout returns an error, never a fake success.
+
+    An optional ``{"run_id": "<kind>:<uuid4>"}`` binds the request to one exact
+    runtime. A mismatch (including a late click for an old run while a new run
+    is active) is refused with ``RUN_ID_MISMATCH`` and nothing is stopped.
     """
+    from auto_tune.ui.hpo_training import RUNTIME_RUN_ID_RE
+
+    requested_run_id = None
+    try:
+        raw_body = await request.body()
+    except Exception:
+        raw_body = b""
+    if raw_body.strip():
+        try:
+            body = json.loads(raw_body)
+        except (ValueError, TypeError):
+            return JSONResponse(
+                {"error": "请求体必须是 JSON 对象", "error_code": "INVALID_REQUEST"},
+                status_code=400)
+        if not isinstance(body, dict):
+            return JSONResponse(
+                {"error": "请求体必须是 JSON 对象", "error_code": "INVALID_REQUEST"},
+                status_code=400)
+        requested_run_id = body.get("run_id")
+        if requested_run_id is not None and (
+                not isinstance(requested_run_id, str)
+                or not RUNTIME_RUN_ID_RE.fullmatch(requested_run_id)):
+            return JSONResponse(
+                {"error": "运行身份不合法", "error_code": "INVALID_RUN_ID"},
+                status_code=400)
+
     sf = os.path.join("log", "training_running.json")
     controller = _RUN_MANAGER.active_manual()
+    if requested_run_id is not None and controller is not None:
+        if getattr(controller, "run_id", None) != requested_run_id:
+            return JSONResponse(
+                {"error": "该运行已不是当前训练，未执行停止",
+                 "error_code": "RUN_ID_MISMATCH"},
+                status_code=409)
+    if requested_run_id is not None and controller is None:
+        _bound_state = read_run_state(sf, run_kind="manual")
+        if _bound_state is not None and _bound_state.run_id != requested_run_id:
+            return JSONResponse(
+                {"error": "该运行已结束或被新运行替代，未执行停止",
+                 "error_code": "RUN_ID_MISMATCH"},
+                status_code=409)
     if controller is not None:
         ok = controller.request_stop()
         if not ok:
@@ -2520,6 +3259,7 @@ async def stop_first_training():
         return JSONResponse({
             "status": "stopped",
             "running": False,
+            "run_id": state.run_id if state else requested_run_id,
             "status_message": state.status if state else "cancelled",
         })
 
@@ -2538,7 +3278,9 @@ async def stop_first_training():
             {"error": "运行控制已中断，无法停止原进程", "error_code": "CONTROLLER_LOST"},
             status_code=409,
         )
-    return JSONResponse({"status": "stopped", "running": False, "status_message": _state.status})
+    return JSONResponse({"status": "stopped", "running": False,
+                         "run_id": _state.run_id,
+                         "status_message": _state.status})
 
 
 # ── Dataset Upload & Analysis ──
@@ -2590,27 +3332,11 @@ def _parse_split_params(body: dict) -> tuple[float, int]:
     return val_ratio, seed_raw
 
 
-def _load_class_names(source_path: Path, ds_info: dict) -> dict[int, str] | None:
-    """Derive the real class-name mapping from a registered data.yaml (no inventing)."""
-    candidates: list[Path] = []
-    registered = ds_info.get("data_yaml_path")
-    if registered:
-        candidates.append(Path(registered))
-    if source_path.is_dir():
-        candidates.extend(source_path.rglob("data.yaml"))
-        candidates.extend(source_path.rglob("data.yml"))
-    for yaml_path in candidates:
-        if not yaml_path.is_file():
-            continue
-        try:
-            with open(yaml_path, encoding="utf-8") as f:
-                data = yaml.safe_load(f) or {}
-            names = data.get("names") or {}
-            if names:
-                return {int(k): v for k, v in names.items()}
-        except (OSError, ValueError, yaml.YAMLError, TypeError):
-            continue
-    return None
+def _dataset_class_error_response(exc: DatasetClassError) -> JSONResponse:
+    """Map a class-source error to a stable 400/409 without leaking paths."""
+    status = 409 if exc.code == "DATASET_CLASSES_CONFLICT" else 400
+    return JSONResponse(
+        {"error": exc.message, "error_code": exc.code}, status_code=status)
 
 
 def _snapshot_error_response(exc: SnapshotError) -> JSONResponse:
@@ -2753,10 +3479,14 @@ def _browse_roots(policy: InputSafetyPolicy) -> JSONResponse:
     available Windows drives are listed, matching the pre-S1.4 behavior.
     """
     if policy.allowed_roots:
-        entries = [
-            {"name": p.name or str(p), "path": str(p), "is_dir": True}
-            for p in (Path(root).resolve(strict=False) for root in policy.allowed_roots)
-        ]
+        mappings = _path_mappings()
+        entries = []
+        for root in policy.allowed_roots:
+            resolved = Path(root).resolve(strict=False)
+            entry = {"name": resolved.name or str(resolved),
+                     "path": str(resolved), "is_dir": True,
+                     "server_path": _server_location(str(resolved), mappings)}
+            entries.append(entry)
         return JSONResponse({"path": "", "parent": None, "entries": entries})
     if os.name == "nt":
         import string
@@ -2800,9 +3530,12 @@ async def browse_folder(request: Request):
             return _browse_roots(policy)
         root = validate_directory_path(path, policy)
         subs = list_safe_subdirectories(root, policy)
-        entries = [{"name": p.name, "path": str(p), "is_dir": True} for p in subs]
+        mappings = _path_mappings()
+        entries = [{"name": p.name, "path": str(p), "is_dir": True,
+                    "server_path": _server_location(str(p), mappings)} for p in subs]
         return JSONResponse({
             "path": str(root),
+            "server_path": _server_location(str(root), mappings),
             "parent": _browse_parent(root, policy),
             "entries": entries,
         })
@@ -2838,29 +3571,41 @@ async def analyze_dataset_folder(request: Request):
         except InputSafetyError as exc:
             return _input_safety_error_response(exc)
 
-        # Find data.yaml or detect dataset structure
+        # Resolve the class source once: Module A and the snapshot that a later
+        # training uses must never disagree about class names.
         dataset_dir = str(root)
-        data_yaml = None
-
-        folder = root
-        yaml_paths = list(folder.rglob("data.yaml")) + list(folder.rglob("data.yml"))
-        if yaml_paths:
-            import yaml as _yaml
-            with open(yaml_paths[0], encoding="utf-8") as f:
-                data_yaml = _yaml.safe_load(f)
-            dataset_dir = str(yaml_paths[0].parent)
-        else:
+        try:
+            resolved = resolve_dataset_class_source(root)
+            data_yaml = resolved.data_yaml
+            dataset_dir = str(resolved.config_dir)
+            class_source = resolved.public()
+            yaml_paths = [resolved.data_yaml_path] if resolved.data_yaml_path else []
+        except DatasetClassError as exc:
+            folder = root
             train_img = folder / "images" / "train"
-            if train_img.exists():
+            jpg_files = list(folder.glob("*.jpg")) + list(folder.glob("*.png"))
+            declares_config = any(
+                (folder / name).is_file()
+                for name in ("data.yaml", "data.yml", "classes.txt"))
+            # Legacy convenience only for a directory that really has no class
+            # definition at all; an existing but empty/invalid definition is
+            # reported instead of being silently replaced by a made-up class.
+            if exc.code == "DATASET_CLASSES_MISSING" and not declares_config \
+                    and (train_img.exists() or jpg_files):
                 data_yaml = {"names": {0: "object"}}
+                class_source = {
+                    "source_kind": "implicit",
+                    "class_count": 1,
+                    "data_yaml_path": None,
+                    "classes_txt_path": None,
+                }
+                yaml_paths = []
+            elif exc.code == "DATASET_CLASSES_MISSING":
+                return JSONResponse({
+                    "error": "找不到 data.yaml 或 images/ 目录。请确保路径指向有效的 YOLO 格式数据集。"
+                }, status_code=400)
             else:
-                jpg_files = list(folder.glob("*.jpg")) + list(folder.glob("*.png"))
-                if jpg_files:
-                    data_yaml = {"names": {0: "object"}}
-                else:
-                    return JSONResponse({
-                        "error": "找不到 data.yaml 或 images/ 目录。请确保路径指向有效的 YOLO 格式数据集。"
-                    }, status_code=400)
+                return _dataset_class_error_response(exc)
 
         # Run Module A analysis
         from auto_tune.modules.dataset_analyzer.analyzer import analyze_dataset
@@ -2868,6 +3613,18 @@ async def analyze_dataset_folder(request: Request):
         ds_config = APP_CONFIG.get("dataset_analyzer", {})
         result = analyze_dataset(dataset_dir, data_yaml, ds_config)
         result.setdefault("dataset_path", dataset_dir)
+
+        # A failed analysis must not register a dataset, rewrite the previous
+        # registration, or fake a successful report. The previous run/task
+        # facts stay untouched; the caller only receives a concise reason.
+        if result.get("error"):
+            return JSONResponse({
+                "status": "error",
+                "error": result["error"],
+                "error_code": result.get("error_code", "DATASET_ANALYSIS_FAILED"),
+                "dataset_path": dataset_dir,
+                "label_audit": result.get("label_audit", {}),
+            }, status_code=422)
 
         # Save report
         upload_id = f"ds_{int(time.time())}"
@@ -2880,10 +3637,15 @@ async def analyze_dataset_folder(request: Request):
         latest_info = {
             "upload_id": upload_id,
             "dataset_path": dataset_dir,
+            "source_dataset_path": dataset_dir,
             "has_data_yaml": bool(yaml_paths),
             "upload_time": time.time(),
             "split": False,
             "data_yaml_path": str(yaml_paths[0]) if yaml_paths else None,
+            "classes_txt_path": class_source.get("classes_txt_path"),
+            "class_source": class_source.get("source_kind"),
+            "class_count": class_source.get("class_count"),
+            "label_audit": result.get("label_audit", {}),
         }
         latest_ds_path = Path("log") / "latest_dataset.json"
         latest_ds_path.parent.mkdir(parents=True, exist_ok=True)
@@ -2894,6 +3656,7 @@ async def analyze_dataset_folder(request: Request):
             "status": "success",
             "dataset_path": dataset_dir,
             "data_yaml_path": str(yaml_paths[0]) if yaml_paths else None,
+            "class_source": class_source,
             "report_path": str(report_path),
             "summary": format_dataset_summary(result),
             "input_scan": {
@@ -3003,13 +3766,14 @@ async def split_dataset(request: Request):
             status_code=400,
         )
 
-    class_names = _load_class_names(source_path, ds_info)
-    if not class_names:
-        return JSONResponse(
-            {"error": "无法从数据集确定类别映射 names，请确保 data.yaml 提供 names 字段",
-             "error_code": "SNAPSHOT_VALIDATION_FAILED"},
-            status_code=400,
-        )
+    try:
+        class_source = resolve_dataset_class_source(
+            source_path, registered_yaml=ds_info.get("data_yaml_path"))
+    except DatasetClassError as exc:
+        # The analysis and the snapshot must use the same resolution; a
+        # conflict or an invalid classes file stops the snapshot explicitly.
+        return _dataset_class_error_response(exc)
+    class_names = class_source.class_names
 
     try:
         snapshot = await asyncio.to_thread(
@@ -3031,6 +3795,15 @@ async def split_dataset(request: Request):
 
     # Register latest only after the snapshot is fully published and verified.
     latest_info = _snapshot_to_latest_info(ds_info, snapshot)
+    latest_info.update({
+        "class_source": class_source.source_kind,
+        "class_count": len(class_names),
+        "classes_txt_path": str(class_source.classes_txt_path)
+        if class_source.classes_txt_path else None,
+        "label_audit": snapshot.label_audit,
+    })
+    if class_source.data_yaml_path is not None:
+        latest_info["source_data_yaml_path"] = str(class_source.data_yaml_path)
     try:
         _write_json_atomic(LATEST_DATASET_PATH, latest_info)
     except OSError as exc:
@@ -3051,6 +3824,10 @@ async def split_dataset(request: Request):
         "val_count": snapshot.val_count,
         "background_count": snapshot.background_count,
         "total_bytes": snapshot.total_bytes,
+        "label_audit": snapshot.label_audit,
+        "class_source": class_source.public(),
+        "container_path": str(Path(snapshot.snapshot_path).resolve()),
+        "server_path": _server_location(str(Path(snapshot.snapshot_path).resolve())),
     }
     # Index the dataset best-effort: an index failure must never change the
     # snapshot success fact, only surface a recoverable warning.
@@ -3064,6 +3841,162 @@ async def split_dataset(request: Request):
             "message": "数据集已创建，但本地索引更新失败",
         }
     return JSONResponse(response)
+
+
+# ── Published snapshot location / read-only browse ──
+
+_SNAPSHOT_FILE_LIMIT = 500
+
+
+def _snapshot_error(code: str, message: str, status: int = 404) -> JSONResponse:
+    return JSONResponse({"error": message, "error_code": code}, status_code=status)
+
+
+def _resolve_published_snapshot(snapshot_id: str) -> Path:
+    """Resolve exactly one published snapshot by id, or raise ``ValueError``.
+
+    Link identity is checked *before* resolution: the snapshot root and the
+    snapshot-id directory must be real directories under
+    ``DATASET_SNAPSHOT_ROOT``. Checking after ``resolve()`` would inspect the
+    link target and accept a snapshot that only appears to be below the root.
+    """
+    if not isinstance(snapshot_id, str) or not _HPO_SNAPSHOT_ID_RE.fullmatch(snapshot_id):
+        raise ValueError("SNAPSHOT_NOT_FOUND")
+    base = Path(DATASET_SNAPSHOT_ROOT)
+    try:
+        base_st = base.lstat()
+    except OSError as exc:
+        raise ValueError("SNAPSHOT_NOT_FOUND") from exc
+    if _is_reparse_like(base):
+        raise ValueError("SNAPSHOT_INVALID")
+    if not stat.S_ISDIR(base_st.st_mode):
+        raise ValueError("SNAPSHOT_NOT_FOUND")
+    snap = base / snapshot_id
+    try:
+        snap_st = snap.lstat()
+    except OSError as exc:
+        raise ValueError("SNAPSHOT_NOT_FOUND") from exc
+    if _is_reparse_like(snap):
+        raise ValueError("SNAPSHOT_INVALID")
+    if not snap.is_dir():
+        raise ValueError("SNAPSHOT_NOT_FOUND")
+    try:
+        base_resolved = base.resolve(strict=True)
+        snap_dir = snap.resolve(strict=True)
+    except OSError as exc:
+        raise ValueError("SNAPSHOT_INVALID") from exc
+    try:
+        snap_dir.relative_to(base_resolved)
+    except ValueError as exc:
+        raise ValueError("SNAPSHOT_INVALID") from exc
+    if snap_dir.parent != base_resolved:
+        raise ValueError("SNAPSHOT_INVALID")
+    try:
+        manifest = json.loads((snap_dir / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        raise ValueError("SNAPSHOT_INVALID") from exc
+    if not isinstance(manifest, dict) or manifest.get("snapshot_id") != snapshot_id:
+        raise ValueError("SNAPSHOT_INVALID")
+    return snap_dir
+
+
+def _snapshot_location_payload(snapshot_id: str, snap_dir: Path) -> dict:
+    mappings = _path_mappings()
+    data_yaml = snap_dir / "data.yaml"
+    container_root = str(snap_dir)
+    server_root = _server_location(container_root, mappings)
+    try:
+        manifest = json.loads((snap_dir / "manifest.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        manifest = {}
+    return {
+        "snapshot_id": snapshot_id,
+        "container_path": container_root,
+        "server_path": server_root,
+        "data_yaml_container_path": str(data_yaml) if data_yaml.is_file() else None,
+        "data_yaml_server_path": _server_location(str(data_yaml), mappings)
+        if data_yaml.is_file() else None,
+        "train_count": manifest.get("train_count"),
+        "val_count": manifest.get("val_count"),
+        "background_count": manifest.get("background_count"),
+    }
+
+
+def _snapshot_relative_path(snap_dir: Path, relative: str) -> Path:
+    """Resolve a client relative path inside one snapshot, rejecting escapes."""
+    text = str(relative or "").strip()
+    if "\x00" in text or text.startswith(("/", "\\")):
+        raise ValueError("SNAPSHOT_PATH_NOT_ALLOWED")
+    if ".." in text.replace("\\", "/").split("/"):
+        raise ValueError("SNAPSHOT_PATH_NOT_ALLOWED")
+    current = snap_dir
+    for part in [p for p in text.replace("\\", "/").split("/") if p]:
+        current = current / part
+        if _is_reparse_like(current):
+            raise ValueError("SNAPSHOT_PATH_NOT_ALLOWED")
+    try:
+        current.relative_to(snap_dir)
+    except ValueError as exc:
+        raise ValueError("SNAPSHOT_PATH_NOT_ALLOWED") from exc
+    if not current.exists():
+        raise ValueError("SNAPSHOT_PATH_NOT_FOUND")
+    if not current.is_dir():
+        raise ValueError("SNAPSHOT_PATH_NOT_ALLOWED")
+    return current
+
+
+@app.get("/api/datasets/snapshots/{snapshot_id}/location")
+async def api_snapshot_location(snapshot_id: str):
+    try:
+        snap_dir = _resolve_published_snapshot(snapshot_id)
+    except ValueError as exc:
+        code = str(exc)
+        return _snapshot_error(code, "该快照不存在或身份不一致。",
+                               status=404 if code == "SNAPSHOT_NOT_FOUND" else 409)
+    return JSONResponse(_snapshot_location_payload(snapshot_id, snap_dir))
+
+
+@app.get("/api/datasets/snapshots/{snapshot_id}/files")
+async def api_snapshot_files(snapshot_id: str, path: str = Query("")):
+    try:
+        snap_dir = _resolve_published_snapshot(snapshot_id)
+        current = _snapshot_relative_path(snap_dir, path)
+    except ValueError as exc:
+        code = str(exc)
+        status = 404 if code.endswith("NOT_FOUND") else (
+            409 if code == "SNAPSHOT_INVALID" else 400)
+        return _snapshot_error(code, "无法浏览该快照目录。", status=status)
+    try:
+        children = sorted(current.iterdir(), key=lambda p: (not p.is_dir(), p.name))
+    except PermissionError:
+        return _snapshot_error("SNAPSHOT_PATH_NOT_ALLOWED", "快照目录权限不足。", 403)
+    except OSError:
+        return _snapshot_error("SNAPSHOT_PATH_NOT_FOUND", "快照目录不可访问。", 404)
+    entries = []
+    truncated = False
+    for child in children:
+        if len(entries) >= _SNAPSHOT_FILE_LIMIT:
+            truncated = True
+            break
+        if _is_reparse_like(child):
+            continue
+        try:
+            stat = child.stat(follow_symlinks=False)
+        except OSError:
+            continue
+        entries.append({
+            "name": child.name,
+            "type": "dir" if child.is_dir() else "file",
+            "size": None if child.is_dir() else stat.st_size,
+            "path": child.relative_to(snap_dir).as_posix(),
+        })
+    return JSONResponse({
+        "snapshot_id": snapshot_id,
+        "path": current.relative_to(snap_dir).as_posix() if current != snap_dir else "",
+        "entries": entries,
+        "truncated": truncated,
+        "location": _snapshot_location_payload(snapshot_id, snap_dir),
+    })
 
 
 # ── Training Upload & Analyze API ──
@@ -3187,7 +4120,7 @@ async def _analyze_train_zip(file: UploadFile) -> JSONResponse:
         # Parse training run — override name with ZIP filename
         from auto_tune.modules.train_analyzer.results_parser import load_training_run
         from auto_tune.modules.train_analyzer.curve_analysis import (
-            analyze_loss_curves, analyze_metric_curves, detect_early_stopping
+            analyze_loss_curves, analyze_metric_curves, early_stopping_for_run
         )
         from auto_tune.modules.train_analyzer.issue_detector import detect_issues
         from auto_tune.modules.train_analyzer.run_comparator import compare_runs, summarize_runs
@@ -3201,7 +4134,7 @@ async def _analyze_train_zip(file: UploadFile) -> JSONResponse:
         ta_config = APP_CONFIG.get("train_analyzer", {})
         curve_analysis = analyze_loss_curves(run_data["results"], ta_config)
         metric_analysis = analyze_metric_curves(run_data["results"], ta_config)
-        early_stop = detect_early_stopping(run_data, ta_config)
+        early_stop = early_stopping_for_run(run_data, ta_config)
         curve_analysis["early_stopping"] = early_stop
         issues = detect_issues(run_data, ta_config)
 
@@ -3324,7 +4257,7 @@ async def analyze_training_folder(request: Request):
         # Run full analysis (same logic as _analyze_train_zip)
         from auto_tune.modules.train_analyzer.results_parser import load_training_run
         from auto_tune.modules.train_analyzer.curve_analysis import (
-            analyze_loss_curves, analyze_metric_curves, detect_early_stopping,
+            analyze_loss_curves, analyze_metric_curves, early_stopping_for_run,
         )
         from auto_tune.modules.train_analyzer.issue_detector import detect_issues
         from auto_tune.modules.train_analyzer.run_comparator import compare_runs, summarize_runs
@@ -3335,7 +4268,7 @@ async def analyze_training_folder(request: Request):
         ta_config = APP_CONFIG.get("train_analyzer", {})
         curve_analysis = analyze_loss_curves(run_data["results"], ta_config)
         metric_analysis = analyze_metric_curves(run_data["results"], ta_config)
-        early_stop = detect_early_stopping(run_data, ta_config)
+        early_stop = early_stopping_for_run(run_data, ta_config)
         curve_analysis["early_stopping"] = early_stop
         issues = detect_issues(run_data, ta_config)
 
@@ -3401,6 +4334,18 @@ async def analyze_training_folder(request: Request):
         with open(report_path, "w", encoding="utf-8") as f:
             json.dump(report, f, ensure_ascii=False, indent=2)
 
+        projection = _build_training_analysis_projection(
+            report, run_data["name"], str(report_path))
+        storage_warning = None
+        try:
+            _write_json_atomic(Path("log") / "latest_training_analysis.json",
+                               projection)
+        except OSError:
+            storage_warning = {
+                "error_code": "ANALYSIS_POINTER_WRITE_FAILED",
+                "message": "分析结果已生成，但保存参考分析指针失败",
+            }
+
         _invalidate_cache("load_data")
 
         s = report["summary"]
@@ -3414,14 +4359,18 @@ async def analyze_training_folder(request: Request):
             "epochs": run_data["results"].get("total_epochs"),
             "best_epoch": run_data["results"].get("best_epoch"),
         }
-        return JSONResponse({
+        response = {
             "status": "success",
             "summary": summary,
+            "analysis": projection,
             "input_scan": {
                 "member_count": scan.member_count,
                 "total_bytes": scan.total_bytes,
             },
-        })
+        }
+        if storage_warning:
+            response["warning"] = storage_warning
+        return JSONResponse(response)
 
     except Exception as e:
         import traceback
@@ -3595,6 +4544,7 @@ async def _start_hpo_verification_training(body: dict):
         broker=broker,
         manager=_RUN_MANAGER,
         reservation_token=reservation_token,
+        cache_roots=getattr(verified, "cache_roots", ()),
     )
     controller.source_hpo = verified.source_public
     _RUN_MANAGER.register(controller)
@@ -3643,22 +4593,25 @@ async def start_first_training(request: Request):
     training_cfg = APP_CONFIG.get("training", {})
     project_cfg = APP_CONFIG.get("project", {})
     data_yaml = body.get("data_yaml") or ""
+    resolved_snapshot_root = None
     if not data_yaml:
         latest = _read_latest_dataset()
         if latest and latest.get("snapshot_id"):
             try:
-                data_yaml = str(_resolve_validated_snapshot_data_yaml(latest))
+                resolved = _resolve_validated_snapshot_data_yaml(latest)
             except SnapshotError as exc:
                 return _snapshot_error_response(exc)
+            data_yaml = str(resolved)
+            resolved_snapshot_root = resolved.parent
         else:
             data_yaml = project_cfg.get("data_yaml") or training_cfg.get("data_yaml", "")
     model = _resolve_training_model(body)
     if isinstance(model, JSONResponse):
         # 解析失败不创建训练目录、不写运行状态、不启动任何进程
         return model
-    epochs = int(body.get("epochs", training_cfg.get("default_epochs", 100)))
-    imgsz = int(body.get("imgsz", training_cfg.get("imgsz", 640)))
-    batch = int(body.get("batch", training_cfg.get("batch", 16)))
+    epochs = int(body.get("epochs", training_cfg.get("default_epochs", DEFAULT_EPOCHS)))
+    imgsz = int(body.get("imgsz", training_cfg.get("imgsz", DEFAULT_IMGSZ)))
+    batch = int(body.get("batch", training_cfg.get("batch", DEFAULT_BATCH)))
     workers = int(body.get("workers", training_cfg.get("workers", 8)))
     patience = int(training_cfg.get("patience", 20))
 
@@ -3667,6 +4620,21 @@ async def start_first_training(request: Request):
             {"error": "数据集路径 (data.yaml) 未配置，请在项目设置中填写"},
             status_code=400,
         )
+
+    # Only a frozen snapshot is a controlled cache scope. An explicit/config
+    # data.yaml is accepted as a snapshot only when it carries a validated
+    # manifest; arbitrary directories are never used as delete targets.
+    cache_roots: list = []
+    if resolved_snapshot_root is not None:
+        cache_roots = [resolved_snapshot_root]
+    else:
+        candidate_root = Path(_os.path.abspath(data_yaml)).parent
+        if (candidate_root / "manifest.json").is_file():
+            try:
+                validate_dataset_snapshot(candidate_root)
+            except SnapshotError as exc:
+                return _snapshot_error_response(exc)
+            cache_roots = [candidate_root]
 
     # The candidate run name is computed read-only: nothing is created on disk
     # until this request actually owns the single training slot, so a losing
@@ -3756,6 +4724,7 @@ async def start_first_training(request: Request):
         broker=broker,
         manager=_RUN_MANAGER,
         reservation_token=reservation_token,
+        cache_roots=cache_roots,
     )
     _RUN_MANAGER.register(controller)
     try:
@@ -3859,6 +4828,11 @@ async def run_stream(run_id: str, after_seq: int = Query(0)):
             "terminal_reason": state.terminal_reason,
             "replay_truncated": True,
         }
+        # Only a completed run's persisted public result may be replayed; a
+        # failed/cancelled task must never render an earlier best card.
+        if state.status == "completed" and state.result:
+            ev["result"] = state.result
+
         yield f"data: {json.dumps(ev, ensure_ascii=False)}\n\n"
 
     return StreamingResponse(
@@ -4075,7 +5049,7 @@ def _resolve_training_model(body: dict):
         )
     project_cfg = APP_CONFIG.get("project", {}) if APP_CONFIG else {}
     training_cfg = APP_CONFIG.get("training", {}) if APP_CONFIG else {}
-    configured = project_cfg.get("model") or training_cfg.get("model", "yolov8n.pt")
+    configured = project_cfg.get("model") or training_cfg.get("model", DEFAULT_MODEL)
     try:
         return str(_MODEL_STORE.resolve_configured_name(configured))
     except ModelStoreError as exc:
@@ -4167,8 +5141,10 @@ def _hpo_detect_dir() -> str:
 # 权重、当前普通训练配置。任何“配置了但不合法”的值都原样返回并附稳定 warning，
 # 绝不静默替换成别的值；任何“缺失”才回退到既有默认。
 
-_HPO_SEARCH_DEFAULTS = {"sampler": "tpe", "budget": 10, "epochs": 30, "seed": 42,
+_HPO_SEARCH_DEFAULTS = {"sampler": "tpe", "budget": 5, "epochs": 25, "seed": 42,
                         "timeout_seconds": 3600,
+                        # 新研究默认探索完整训练集的 50%（旧研究记录保持原值）
+                        "train_ratio_percent": 50,
                         # 评价模式：UI 默认全面模式（后端契约仍兼容旧单指标语义）
                         "evaluation_mode": "comprehensive"}
 _HPO_BATCH_RANGE = (1, 256)
@@ -4315,13 +5291,103 @@ def _default_model_binding(project_cfg: dict, training_cfg: dict) -> dict:
                     "source": source_key, "available": True,
                     "reason_code": "MODEL_BOUND"}
 
-    fallback = _model_row_by_name("yolov8n.pt")
+    fallback = _model_row_by_name(DEFAULT_MODEL)
     if fallback is not None:
         return {"model_id": fallback.model_id, "name": fallback.name,
-                "source": "fallback:yolov8n.pt", "available": True,
+                "source": f"fallback:{DEFAULT_MODEL}", "available": True,
                 "reason_code": "MODEL_BOUND"}
     return {"model_id": None, "name": None, "source": None, "available": False,
             "reason_code": "MODEL_MISSING"}
+
+
+def build_training_defaults() -> dict:
+    """Read-only server-side default for a new ordinary training run.
+
+    The page binds the configured initial weight after the controlled-library
+    list arrives; this shares :func:`_default_model_binding` with HPO, so the
+    project/training precedence and the ``yolov8m.pt`` fallback exist exactly
+    once. A missing or illegal configured name stays unavailable and is
+    reported — the client never swaps in another weight.
+    """
+    project_cfg = dict(APP_CONFIG.get("project") or {})
+    training_cfg = dict(APP_CONFIG.get("training") or {})
+    return {"model": _default_model_binding(project_cfg, training_cfg)}
+
+
+@app.get("/api/training/defaults")
+async def training_defaults():
+    """Never starts training; it only reports the configured binding."""
+    return JSONResponse(build_training_defaults())
+
+
+@app.get("/api/training/reference-conditions")
+async def reference_conditions(run_name: str = Query(..., min_length=1, max_length=128)):
+    """Read-only condition preview for LLM tuning's confirmation step.
+
+    The reference run's real model/imgsz/batch/epochs are reported unchanged
+    (``inherited``), alongside the product target defaults and the controlled
+    weights a user may select for *this* run. Confirming a different model/size/
+    batch is an approved contract: the chosen values are validated again on
+    ``/tuning/start``, frozen for the whole run and recorded separately from the
+    reference original. This endpoint never writes, starts training, or resolves
+    a weight path for the client.
+    """
+    if (run_name in (".", "..")
+            or re.search(r"[/\\:\[\]\x00]", run_name)
+            or Path(run_name).name != run_name):
+        return JSONResponse(
+            {"error": "参考运行名称无效", "error_code": "REFERENCE_RUN_INVALID"},
+            status_code=400)
+    from auto_tune.modules.agent_engine.executor import read_args_yaml
+
+    detect_root = Path(find_detect_dir()).resolve()
+    run_dir = (detect_root / run_name).resolve()
+    if run_dir.parent != detect_root or not run_dir.is_dir():
+        return JSONResponse(
+            {"error": "参考运行不存在", "error_code": "REFERENCE_RUN_INVALID"},
+            status_code=404)
+    args_path = run_dir / "args.yaml"
+    if not args_path.is_file() or not (run_dir / "results.csv").is_file():
+        return JSONResponse(
+            {"error": "参考运行缺少 args.yaml / results.csv",
+             "error_code": "REFERENCE_RUN_INVALID"},
+            status_code=400)
+    args = read_args_yaml(str(run_dir))
+    inherited = {
+        "model": os.path.basename(str(args.get("model") or "")) or None,
+        "epochs": args.get("epochs"),
+        "imgsz": args.get("imgsz"),
+        "batch": args.get("batch"),
+    }
+    target = {
+        "model": DEFAULT_MODEL,
+        "epochs": DEFAULT_EPOCHS,
+        "imgsz": DEFAULT_IMGSZ,
+        "batch": DEFAULT_BATCH,
+    }
+    differences = {
+        key: {"inherited": inherited[key], "product_default": target[key]}
+        for key in target
+        if inherited.get(key) is not None and inherited[key] != target[key]
+    }
+    try:
+        models = [row.public_dict() for row in _MODEL_STORE.list_models()]
+    except (ModelStoreError, OSError):
+        # A listing failure must not enable a client-supplied weight: keep the
+        # option list empty and let the page explain that the library is
+        # temporarily unavailable.
+        models = []
+    return JSONResponse({
+        "run_name": run_name,
+        "inherited": inherited,
+        "product_default": target,
+        "differences": differences,
+        "model_switch_allowed": True,
+        "models": models,
+        "reason_code": None,
+        "note": "本次调优可在启动前从受控权重库选择模型，并确认图像尺寸与 Batch；"
+                "参考运行的原条件会单独保留，训练条件不同会明确标注。",
+    })
 
 
 def build_hpo_defaults() -> dict:
@@ -4345,9 +5411,9 @@ def build_hpo_defaults() -> dict:
         warnings.append({"code": "CONFIG_VALUE_INVALID", "field": key})
         return raw
 
-    batch = number("batch", *_HPO_BATCH_RANGE, fallback=16)
-    imgsz = number("imgsz", *_HPO_IMGSZ_RANGE, fallback=640, multiple=32)
-    formal_epochs = number("default_epochs", *_HPO_EPOCHS_RANGE, fallback=100)
+    batch = number("batch", *_HPO_BATCH_RANGE, fallback=DEFAULT_BATCH)
+    imgsz = number("imgsz", *_HPO_IMGSZ_RANGE, fallback=DEFAULT_HPO_IMGSZ, multiple=32)
+    formal_epochs = number("default_epochs", *_HPO_EPOCHS_RANGE, fallback=DEFAULT_EPOCHS)
     gpus = _available_gpus()
     dev, device_notice = _default_device(configured("device"), gpus)
     if device_notice is not None:
@@ -4371,6 +5437,7 @@ def build_hpo_defaults() -> dict:
             "seed": _HPO_SEARCH_DEFAULTS["seed"],
             "timeout_seconds": _HPO_SEARCH_DEFAULTS["timeout_seconds"],
             "evaluation_mode": _HPO_SEARCH_DEFAULTS["evaluation_mode"],
+            "train_ratio_percent": _HPO_SEARCH_DEFAULTS["train_ratio_percent"],
             "batch": batch,
             "imgsz": imgsz,
             "device": dev,
@@ -4386,6 +5453,13 @@ def build_hpo_defaults() -> dict:
         # 正式训练默认取当前**普通训练**配置，绝不沿用验收研究的 epochs1/imgsz64
         "formal": {"epochs": formal_epochs, "batch": batch, "imgsz": imgsz,
                    "device": dev},
+        # Product-level target for a NEW formal training run. The existing
+        # study contract still pins model/imgsz/batch to the research
+        # conditions; this block is for explicit confirmation/display only and
+        # must not be silently applied to an old study.
+        "formal_target": {"model": DEFAULT_MODEL, "epochs": DEFAULT_EPOCHS,
+                          "imgsz": DEFAULT_IMGSZ, "batch": DEFAULT_BATCH,
+                          "device": dev},
         "config_warnings": warnings,
     }
 
@@ -4429,6 +5503,9 @@ app.include_router(
         build_deps=_hpo_training_deps,
         # 权威实验索引的只读访问器：把“查看结果”绑定到索引详情身份（不是 JSON 历史 ID）
         index=lambda: _local_index_service(),
+        # 正式训练可选的受控初始权重：只按 model_id 解析当前库事实（含 SHA-256
+        # 复核），客户端永远不能提交路径。
+        model_resolver=lambda model_id: _MODEL_STORE.resolve_record(model_id),
     ),
     prefix="/api/hpo",
 )

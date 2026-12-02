@@ -15,6 +15,12 @@
 # Local configuration (the sanitized template stays in the build context)
 auto_tune/config.yaml
 qwen.txt
+d.txt
+t.txt
+outputs
+历史日志
+交付
+*.tar
 *.local.yaml
 
 # Local credential files. The container's persisted key file lives in the

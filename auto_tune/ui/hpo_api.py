@@ -23,7 +23,7 @@ from typing import Literal
 
 from fastapi import APIRouter, Query, Request
 from fastapi.responses import JSONResponse
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, StrictInt, ValidationError
 
 from auto_tune.modules.hpo import (
     ExecutionConfig,
@@ -321,6 +321,13 @@ class CreateStudyConfig(StudyConfig):
 
     evaluation_mode: CreateEvaluationMode = "comprehensive"
     objective: ObjectiveCode = COMPREHENSIVE_OBJECTIVE
+    # New-study defaults (the persisted StudyConfig keeps its old 10/30 defaults
+    # so existing hpo-study-v1 records are read unchanged).
+    budget: StrictInt = Field(default=5, ge=1, le=100)
+    epochs: StrictInt = Field(default=25, ge=1, le=1000)
+    # New studies explore on 50% of the bound snapshot's train split by default;
+    # old studies keep their recorded (or absent -> 100%) value.
+    train_ratio_percent: StrictInt = Field(default=50, ge=10, le=100)
 
 
 class CreateStudyRequest(BaseModel):
@@ -694,6 +701,11 @@ def _build_status_payload(service, runner, manager, study_id: str) -> dict:
         "created_at": study.created_at,
         "revision": study.revision,
         "study_epochs": study.config.epochs,
+        "train_ratio_percent": study.config.train_ratio_percent,
+        "train_subset": (study.train_subset.model_dump(mode="json")
+                         if study.train_subset is not None else None),
+        "dataset_scope": ("train_subset" if study.train_subset is not None
+                          else "full_train"),
         "snapshot_short_id": study.snapshot_binding.snapshot_id[:8],
         "batch": execution.config.batch if execution is not None else None,
         "imgsz": execution.config.imgsz if execution is not None else None,
@@ -723,6 +735,9 @@ def _search_space_payload(study, execution) -> dict:
         "seed": study.config.seed,
         "snapshot": study.snapshot_binding.snapshot_id[:8],
         "model": os.path.basename(study.model_binding.model_path),
+        "train_ratio_percent": study.config.train_ratio_percent,
+        "dataset_scope": ("train_subset" if study.train_subset is not None
+                          else "full_train"),
     }
     return payload
 
@@ -761,6 +776,10 @@ def _best_payload(service, runner, study, ranked) -> dict:
     payload["ranked_count"] = len(ranked)
     payload["is_tie"] = (len(ranked) > 1 and ranked[1].result is not None
                          and ranked[1].result.value == top.result.value)
+    # This ranking is over the exploration condition, never a full-train best.
+    payload["train_ratio_percent"] = study.config.train_ratio_percent
+    payload["dataset_scope"] = ("train_subset" if study.train_subset is not None
+                                else "full_train")
     try:
         payload["artifacts"] = trial_artifacts_available(
             service, runner, study.study_id, top.trial_id)

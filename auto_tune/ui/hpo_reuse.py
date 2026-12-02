@@ -11,6 +11,7 @@ the winner's ``best.pt``.
 from __future__ import annotations
 
 from dataclasses import dataclass, field
+from pathlib import Path
 
 from auto_tune.modules.hpo import HpoError, rank_trials, require_gpu_device
 from auto_tune.modules.hpo.execution_adapter import FIXED_PARAMS
@@ -30,6 +31,8 @@ class VerifiedHpoConfig:
     epoch: int
     effective: dict = field(default_factory=dict)
     source_public: dict = field(default_factory=dict)
+    # Frozen dataset roots whose derived label caches must be rebuilt at launch.
+    cache_roots: tuple[str, ...] = ()
 
 
 def resolve_hpo_verification(service, runner, study_id, trial_id) -> VerifiedHpoConfig:
@@ -53,7 +56,9 @@ def resolve_hpo_verification(service, runner, study_id, trial_id) -> VerifiedHpo
         raise HpoError("HPO_SOURCE_INVALID", "来源不是当前排名第一的成功试验")
 
     # Reject a binding/environment drift before anything is built or started.
-    service.validate_binding(study_id)
+    # Same-condition verification trains on the frozen exploration subset, so
+    # its per-sample content is re-hashed here (real launch boundary).
+    service.validate_binding(study_id, verify_subset_content=True)
 
     try:
         validate_candidate(top.candidate_params, epochs=study.config.epochs)
@@ -71,7 +76,13 @@ def resolve_hpo_verification(service, runner, study_id, trial_id) -> VerifiedHpo
 
     effective = dict(FIXED_PARAMS)
     effective["model"] = study.model_binding.model_path
-    effective["data"] = study.snapshot_binding.data_yaml_path
+    # Same-condition verification reuses the study's exploration subset; only
+    # the formal training path uses the full snapshot train split.
+    effective["data"] = (
+        study.train_subset.data_yaml_path
+        if getattr(study, "train_subset", None) is not None
+        else study.snapshot_binding.data_yaml_path
+    )
     effective["epochs"] = study.config.epochs
     effective["seed"] = study.config.seed
     effective["batch"] = execution.config.batch
@@ -91,6 +102,9 @@ def resolve_hpo_verification(service, runner, study_id, trial_id) -> VerifiedHpo
         "value": top.result.value,
         "epoch": top.result.evidence.epoch,
     }
+    cache_roots = [str(Path(study.snapshot_binding.snapshot_path))]
+    if getattr(study, "train_subset", None) is not None:
+        cache_roots.append(str(Path(study.train_subset.subset_path)))
     return VerifiedHpoConfig(
         study_id=study_id,
         trial_id=top.trial_id,
@@ -99,4 +113,5 @@ def resolve_hpo_verification(service, runner, study_id, trial_id) -> VerifiedHpo
         epoch=top.result.evidence.epoch,
         effective=effective,
         source_public=source_public,
+        cache_roots=tuple(cache_roots),
     )
